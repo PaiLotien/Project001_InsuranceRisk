@@ -48,6 +48,8 @@ def snip(source: str, section: str, text: str) -> dict:
 
 
 def md_sections(rel: str) -> list[dict]:
+    if not rc.approved_source(rel):
+        raise ValueError("训练知识片段不在业务白名单内")
     path = ROOT / "knowledge" / rel
     return [snip(rel, sec, body) for sec, body in rc._md_sections(path.read_text(encoding="utf-8")) if body.strip()]
 
@@ -256,8 +258,7 @@ def gen_alert_explanations(n: int = 48):
     alerts = df[df["lvl"] != "normal"]
     chosen = alerts.sample(min(n, len(alerts)), random_state=7)
     secs = {s["section"].split(" > ")[-1]: s for s in md_sections(THRESH_DOC)}
-    src_sec = [s for s in md_sections("项目文档/data_sources.md") if "缺口" in s["section"]][0] \
-        if (ROOT / "knowledge/项目文档/data_sources.md").exists() else None
+    src_sec = next((s for s in md_sections("平台规则/行业对标数据与口径.md") if "缺口" in s["section"]), None)
     fields = ["机构", "车型", "预期成本率", "预期赔付率", "成本率1", "累计出险频度", "案均赔款_元", "单均保费_元"]
     for _, row in chosen.iterrows():
         raw = {k: row[k] for k in fields}
@@ -380,7 +381,7 @@ def summarize(text: str, limit: int = 260) -> str:
 
 
 def gen_sections():
-    for rel in ["平台规则/三级预警阈值规则.md", "平台规则/11.1反馈修复口径.md", "平台规则/赔付率三要素归因分解.md",
+    for rel in ["平台规则/三级预警阈值规则.md", "平台规则/赔付率三要素归因分解.md",
                 "平台规则/行业对标数据与口径.md"]:
         for sec in md_sections(rel):
             title = sec["section"].split(" > ")[-1]
@@ -553,8 +554,8 @@ def main():
     for old in OUT.glob("*.jsonl"):
         old.unlink()
     # 干扰片段：取知识文档与规则章节（与线上检索的片段风格一致）
-    for rel in ["平台规则/三级预警阈值规则.md", "平台规则/11.1反馈修复口径.md", "平台规则/赔付率三要素归因分解.md",
-                "平台规则/行业对标数据与口径.md", "指标口径/数据与指标口径方案.md"]:
+    for rel in ["平台规则/三级预警阈值规则.md", "平台规则/赔付率三要素归因分解.md",
+                "平台规则/行业对标数据与口径.md", "平台规则/核心指标口径速查.md"]:
         for s in md_sections(rel):
             DISTRACTORS.append(snip(s["source"], s["section"], s["text"][:260]))
     gen_rules(); gen_quality(); gen_metrics(); gen_boundaries(); gen_alert_explanations()

@@ -8,7 +8,7 @@ import yaml
 from sklearn.ensemble import IsolationForest
 
 
-def score_anomalies(current, metrics, *, reference=None, dimensions=("机构", "车型"), random_state=42):
+def score_anomalies(current, metrics, *, reference=None, dimensions=("机构", "车型"), random_state=42, group_standardize=False):
     """每个机构×车型必须唯一；0—100 为森林异常强度。
 
     top_metric 为单指标替换为训练中位数后异常分数下降最大的指标；
@@ -27,6 +27,26 @@ def score_anomalies(current, metrics, *, reference=None, dimensions=("机构", "
     y = current[metrics].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
     if len(x) < 2 or x.notna().sum().eq(0).any() or y.notna().sum(axis=1).eq(0).any():
         raise ValueError("训练样本不足、指标全缺失或当前行全缺失")
+    if group_standardize and "车型" in current and "车型" in training:
+        global_mean = x.mean()
+        global_scale = x.std(ddof=0).where(lambda z:z.gt(1e-9), 1.0)
+        def standardize(values, source):
+            normalized = pd.DataFrame(index=values.index, columns=metrics,dtype=float)
+            scopes = pd.Series("全体（车型样本不足或无变异）",index=values.index)
+            for group in source["车型"].unique():
+                mask = source["车型"].eq(group)
+                peer = x.loc[training["车型"].eq(group)]
+                scale = peer.std(ddof=0)
+                good = len(peer)>=5 and peer.notna().sum().ge(5).all() and scale.gt(1e-9).all()
+                mean, std = (peer.mean(),scale) if good else (global_mean,global_scale)
+                normalized.loc[mask] = (values.loc[mask]-mean)/std
+                if good: scopes.loc[mask]="同车型"
+            return normalized,scopes
+        # transform both against original training distribution before replacing x
+        y, scope = standardize(y,current)
+        x,_ = standardize(x,training)
+        output["direction"] = np.where(y[metrics[0]].isna(),"数据不足",np.where(y[metrics[0]]>0,"偏高",np.where(y[metrics[0]]<0,"偏低","持平")))
+        output["baseline_scope"] = scope
     median = x.median()
     x, y = x.fillna(median), y.fillna(median)
     model = IsolationForest(n_estimators=200, random_state=random_state, contamination="auto")

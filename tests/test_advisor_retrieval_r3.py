@@ -52,9 +52,9 @@ def test_questionnaire_downweighted_and_mirror_deduplicated(kb):
     (knowledge / "业务输入").mkdir()
     (knowledge / "镜像").mkdir()
     q = "# 问卷\n累计出险频度 是否包含 RBNR 请教您"
-    (knowledge / "业务输入" / "调研问卷.md").write_text(q)
-    (knowledge / "镜像" / "调研问卷.md").write_text(q)
-    (knowledge / "定义.md").write_text("# 定义\n累计出险频度 含 RBNR 不含 IBNR")
+    (knowledge / "业务输入" / "调研问卷.md").write_text(q, encoding="utf-8")
+    (knowledge / "镜像" / "调研问卷.md").write_text(q, encoding="utf-8")
+    (knowledge / "定义.md").write_text("# 定义\n累计出险频度 含 RBNR 不含 IBNR", encoding="utf-8")
     with patch.object(rc, "embed", side_effect=same_vec):
         service.rebuild_index()
         idx = rc.KnowledgeIndex(index)
@@ -92,8 +92,8 @@ def test_model_names_accept_latest_tag():
 
 def test_max_per_source_caps_one_document(kb):
     knowledge, index = kb
-    (knowledge / "长文.md").write_text("# 一\n出险频度 甲\n# 二\n出险频度 乙\n# 三\n出险频度 丙")
-    (knowledge / "短文.md").write_text("# 四\n出险频度 丁")
+    (knowledge / "长文.md").write_text("# 一\n出险频度 甲\n# 二\n出险频度 乙\n# 三\n出险频度 丙", encoding="utf-8")
+    (knowledge / "短文.md").write_text("# 四\n出险频度 丁", encoding="utf-8")
     with patch.object(rc, "embed", side_effect=same_vec):
         service.rebuild_index()
         idx = rc.KnowledgeIndex(index)

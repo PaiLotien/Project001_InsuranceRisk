@@ -65,6 +65,7 @@ def _province_map(frame, value, title, colorscale):
 
 def render_industry():
     page_title("行业对标", "中国保险业公开统计 · 宏观态势与行业基准")
+    st.warning("本页为外部宏观参考，不能与当前机构监测数据直接比较。")
     if not china_available():
         st.warning("未找到中国行业公开统计文件，请检查 data/official/china/。")
         return
@@ -77,9 +78,13 @@ def render_industry():
     annual = motor[motor["期间(本年累计)"].str.endswith("01~12")]
     last_full = annual.iloc[-1]
     ytd = motor.iloc[-1]
+    section("车险专项指标")
     kpi_row([
         (f"全国车险保费（{last_full['期间(本年累计)'][:4]} 年）", f"{last_full['机动车辆保险保费_亿元']:,.0f}", "亿元", "", "金融监管总局"),
         (f"车险保费（{ytd['期间(本年累计)'].replace('-01~', ' 年 1–')} 月累计）", f"{ytd['机动车辆保险保费_亿元']:,.0f}", "亿元", "", "金融监管总局"),
+    ])
+    section("财产险全险种与车辆宏观指标")
+    kpi_row([
         (f"全国财产险简单赔付率（{latest_year}）", f"{national['财产险简单赔付率_%']:.1f}", "%", "slate", "国家统计局"),
         (f"最高省份：{top['地区']}（{latest_year}）", f"{top['财产险简单赔付率_%']:.1f}", "%", "red", "财产险全险种口径"),
         (f"民用汽车拥有量（{int(vehicles['年末'].iloc[0])} 年末）", f"{vehicles['民用汽车_万辆'].sum():,.0f}", "万辆", "slate", "31 省合计"),
@@ -176,12 +181,20 @@ def render_industry():
              "基准纯风险保费代表行业期望赔付成本，不是实际成交保费；使用时注明“2020 版”。")
 
     with tabs[4]:
-        prem = province_frame(nbs, 2024)[["地区", "保费_财产险业务", "赔付_财产险业务"]]
+        # 仅采用两表共同年份，不能拿 2025 保费除以 2024 汽车数量。
+        common = set(nbs["数据年度"].astype(int)) & set(vehicles["年末"].astype(int))
+        if not common:
+            st.info("保费和汽车保有量没有共同年份，无法计算同年代理指标。")
+            return
+        proxy_year = max(common)
+        st.caption(f"同年代理指标：{proxy_year} 年")
+        vehicles = vehicles[vehicles["年末"].astype(int).eq(proxy_year)]
+        prem = province_frame(nbs, proxy_year)[["地区", "保费_财产险业务", "赔付_财产险业务"]]
         merged = prem.merge(vehicles.rename(columns={"省份": "地区"}), on="地区", how="inner")
         merged["财产险保费/汽车(元)"] = merged["保费_财产险业务"] * 1e8 / (merged["民用汽车_万辆"] * 1e4)
         merged["财产险赔付/汽车(元)"] = merged["赔付_财产险业务"] * 1e8 / (merged["民用汽车_万辆"] * 1e4)
         show = merged[["地区", "民用汽车_万辆", "保费_财产险业务", "财产险保费/汽车(元)", "财产险赔付/汽车(元)"]].rename(
             columns={"民用汽车_万辆": "民用汽车(万辆)", "保费_财产险业务": "财产险保费(亿元)"}).round(1)
         st.dataframe(present_frame(show.sort_values("财产险保费/汽车(元)", ascending=False)), hide_index=True, use_container_width=True, height=420)
-        note("代理指标：2024 年省级财产险保费（国家统计局）÷ 2024 年末民用汽车拥有量（国家统计局）。"
+        note(f"代理指标：{proxy_year} 年省级财产险保费（国家统计局）÷ {proxy_year} 年末民用汽车拥有量（国家统计局）。"
              "分子含非车险险种、分母不等于承保车辆，仅用于横向规模比较，不能视为车均保费。")

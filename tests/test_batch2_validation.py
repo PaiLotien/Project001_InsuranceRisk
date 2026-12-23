@@ -25,7 +25,7 @@ def valid():
 
 
 def test_valid_schema_and_rule_count():
-    assert len(yaml.safe_load((ROOT / "config/data_quality_rules.yaml").read_text())["schema_rules"]) >= 20
+    assert len(yaml.safe_load((ROOT / "config/data_quality_rules.yaml").read_text(encoding="utf-8"))["schema_rules"]) >= 20
     assert validate_frame(valid()).empty
 
 
@@ -100,7 +100,7 @@ def test_calamine_and_fallback():
 
 
 def test_quality_business_toggle_and_daily_warning():
-    original = yaml.safe_load((ROOT / "config/data_quality_rules.yaml").read_text())
+    original = yaml.safe_load((ROOT / "config/data_quality_rules.yaml").read_text(encoding="utf-8"))
     df = valid()
     df["当日值"] = 1
     df["当月天数"] = 30

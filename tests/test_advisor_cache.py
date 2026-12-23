@@ -26,8 +26,8 @@ def env(tmp_path, monkeypatch):
     index_dir, skills_dir = tmp_path / "index", tmp_path / "skills"
     index_dir.mkdir()
     skills_dir.mkdir()
-    (index_dir / "manifest.json").write_text(json.dumps({"files": {"a.md": "h1"}, "embed_model": "e"}))
-    (skills_dir / "s.md").write_text("# 角色\n顾问")
+    (index_dir / "manifest.json").write_text(json.dumps({"files": {"a.md": "h1"}, "embed_model": "e"}), encoding="utf-8")
+    (skills_dir / "s.md").write_text("# 角色\n顾问", encoding="utf-8")
     monkeypatch.setattr(rc, "INDEX_DIR", index_dir)
     monkeypatch.setattr(rc, "SKILLS_DIR", skills_dir)
     monkeypatch.setitem(rc.CFG, "cache_enabled", True)
@@ -71,10 +71,10 @@ def test_invalidated_by_context_kb_skill_and_mode(env):
         assert stream.call_count == 1
         service.ask_advisor("阈值？", {"预期成本率": "96.0%"})  # 系统数据变化
         assert stream.call_count == 2
-        (index_dir / "manifest.json").write_text(json.dumps({"files": {"a.md": "h2"}, "embed_model": "e"}))
+        (index_dir / "manifest.json").write_text(json.dumps({"files": {"a.md": "h2"}, "embed_model": "e"}), encoding="utf-8")
         service.ask_advisor("阈值？", {"预期成本率": "96.0%"})  # 知识库变化
         assert stream.call_count == 3
-        (skills_dir / "s.md").write_text("# 角色\n顾问 v2")
+        (skills_dir / "s.md").write_text("# 角色\n顾问 v2", encoding="utf-8")
         service.ask_advisor("阈值？", {"预期成本率": "96.0%"})  # Skill 变化
         assert stream.call_count == 4
         service.ask_advisor("阈值？", {"预期成本率": "96.0%"})
@@ -117,7 +117,7 @@ def test_rebuild_index_purges_old_entries(env, tmp_path, monkeypatch):
     stale.put("old", "old-version", "q", {"raw": "x"})
     knowledge = tmp_path / "kb"
     knowledge.mkdir()
-    (knowledge / "a.md").write_text("R008 规则")
+    (knowledge / "a.md").write_text("R008 规则", encoding="utf-8")
     monkeypatch.setattr(rc, "KNOWLEDGE_DIR", knowledge)
     monkeypatch.setattr(rc, "INDEX_DIR", tmp_path / "fresh_index")
     monkeypatch.setattr(service, "sync_knowledge", lambda: None)

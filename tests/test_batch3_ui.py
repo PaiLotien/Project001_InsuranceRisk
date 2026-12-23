@@ -16,7 +16,7 @@ from src.parser.excel_loader import read_excel
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "src/dashboard/streamlit_app.py"
-NAV = ['监测总览', '预警中心', '归因分析', '数据质量', '处置跟踪', '预警通知', '行业对标', 'AI 风控顾问', '系统设置']
+NAV = ['监测总览', '数据质量', '预警中心', '归因分析', '预警通知', '处置跟踪', '行业对标', 'AI 风控顾问', '系统设置']
 FORBIDDEN = re.compile(r"Demo|demo|测试|原型|演示|样例数据")
 CHINA = "中国行业监测视图（国家统计局 / 金融监管总局 / 精算师协会公开统计）"
 
@@ -43,7 +43,7 @@ def test_navigation_titles_and_no_prototype_wording(tmp_path):
             assert not bad, (page, bad[:3])
             joined = "\n".join(texts)
             assert "车险智能风控平台" in joined and "IRDS · Insurance Risk Dynamic Surveillance" in joined
-            assert "内部版本 2026.11" in joined
+            assert "内部版本 2026.12" in joined
 
 
 def test_page_config_and_default_dataset():
@@ -121,5 +121,5 @@ def test_cases_page_creates_case_in_isolated_db(tmp_path):
 
 def test_batch_send_keeps_normal_delivery_behavior():
     source = inspect.getsource(batch_panel.render_batch_panel)
-    assert '"发送全部预警通知"' in source
+    assert '"发送所选预警通知"' in source
     assert "dry_run=True" not in source and "sender=send_batch_item" in source

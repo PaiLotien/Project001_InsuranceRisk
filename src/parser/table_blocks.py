@@ -92,7 +92,7 @@ def read_table_blocks(ws) -> list[pd.DataFrame]:
                 value = safe_float(raw[j]) if j < len(raw) else None
                 if value is None:
                     continue
-                if "%" in ws.cell(i + 1, j + 1).number_format and metric not in ("签单保费_万元", "单均保费_元", "案均赔款"):
+                if "%" in ws.cell(i + 1, j + 1).number_format and (period in ("月同比", "月环比", "同比", "同比率", "环比") or metric not in ("签单保费_万元", "单均保费_元", "案均赔款", "满期保费")):
                     value *= 100
                 unit_context = safe_str(merged.get((header + 1, j + 1), rows[header][j]))
                 unit_context += " " + context

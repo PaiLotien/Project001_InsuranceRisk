@@ -13,7 +13,7 @@ LEVELS = {"yellow": 1, "orange": 2, "red": 3}
 
 
 def dispatch(alerts, *, config=None, runtime=None, now=None):
-    config = config or yaml.safe_load((ROOT / "config/notification_rules.yaml").read_text())["delivery"]
+    config = config or yaml.safe_load((ROOT / "config/notification_rules.yaml").read_text(encoding="utf-8"))["delivery"]
     runtime = Path(runtime or ROOT / "data/runtime")
     runtime.mkdir(parents=True, exist_ok=True)
     now = now if now is not None else datetime.now(timezone.utc).timestamp()

@@ -151,9 +151,10 @@ def render_region_map(df: pd.DataFrame, focus_branch: str = "全辖", height: in
     coords = BRANCH_COORDS.get(focus_branch, BRANCH_COORDS["全辖"])
     fig.update_geos(
         visible=True,
-        showcountries=True,
+        showcountries=False,
+        showframe=False,
         showland=True,
-        landcolor="#e2e8f0",
+        landcolor="#f8fafc",
         lakecolor="#f8fafc",
         showlakes=True,
         countrycolor="rgba(71,85,105,.35)",

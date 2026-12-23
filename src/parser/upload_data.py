@@ -102,10 +102,14 @@ def read_uploaded_data(uploaded_file, source_sheet: str | None = None) -> pd.Dat
         frame = unique_records(frame)
     except ValueError as exc:
         raise UploadReadError(str(exc)) from exc
+    if "来源行" not in frame and "来源行号" not in frame:
+        frame["来源行"] = range(2, len(frame) + 2)
+    raw_validation_rows = frame.to_dict("records")
     smart_issues = validate_frame(frame, source_sheet)
     frame = apply_alert_rules(frame)
     frame = annotate_validation(frame, validate_core_frame(frame))
     frame.attrs["smart_validation"] = smart_issues.to_dict("records")
+    frame.attrs["raw_validation_rows"] = raw_validation_rows
     frame.attrs["quality_top3"] = top3(smart_issues)
     frame.attrs["all_periods"] = all_periods if blocks else frame.to_dict("records")
     frame.attrs["unit_warnings"] = list(dict.fromkeys(w for b in blocks for w in b.attrs.get("unit_warnings", [])))

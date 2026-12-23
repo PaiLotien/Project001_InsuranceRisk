@@ -42,7 +42,7 @@ def safe_condition(expression, values):
 
 @lru_cache(maxsize=8)
 def _matrix_config(path, mtime):
-    return yaml.safe_load(Path(path).read_text()) or {}
+    return yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
 
 
 def matrix_threshold(branch, vehicle, rule_id, default):

@@ -36,12 +36,18 @@ _METRIC_TO_YAML_KEY = {
 }
 
 
-def _load_config() -> dict[str, Any]:
-    """读取通知规则配置。"""
-    if not _CONFIG_PATH.exists():
-        raise FileNotFoundError(f"通知规则配置文件不存在: {_CONFIG_PATH}")
-    with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
+from functools import lru_cache
+from copy import deepcopy
+
+@lru_cache(maxsize=4)
+def _cached_config(path, modified, size):
+    with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+def _load_config() -> dict[str, Any]:
+    """按文件版本缓存，配置变化时立即失效。"""
+    stat = _CONFIG_PATH.stat()
+    return deepcopy(_cached_config(str(_CONFIG_PATH), stat.st_mtime_ns, stat.st_size))
 
 
 class Recipient:

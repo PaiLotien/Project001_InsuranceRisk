@@ -4,12 +4,12 @@ embed_model: bge-m3-local
 knowledge_dir: knowledge
 index_dir: knowledge_index
 skills_dir: skills
-top_k: 4
+top_k: 2
 chunk_chars: 600
 chunk_overlap: 80
-min_cos: 0.35
+min_cos: 0.75
 # 每个检索片段送入模型的最大字符数（0 = 不截断）；片段越短，CPU 预填充越快
-hit_chars: 600
+hit_chars: 450
 temperature: 0.1
 # 提示词约 1.5k–2.5k token，4096 足够；上下文越小，KV 缓存与预填充越省
 num_ctx: 4096

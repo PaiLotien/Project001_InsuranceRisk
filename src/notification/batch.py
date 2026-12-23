@@ -26,13 +26,13 @@ def batch_signature(df, threshold):
     return hashlib.sha256((str(threshold) + rows).encode()).hexdigest()
 
 
-def prepare_batch(df, threshold):
+def prepare_batch(df, threshold, *, to_override="", additional_cc=""):
     items = []
     for _, row in unique_alerts(df).iterrows():
         context = get_notification_context(row)
-        to_list = parse_addresses(";".join(context.to_list))
+        to_list = parse_addresses(to_override or ";".join(context.to_list))
         to_keys = {address.lower() for address in to_list}
-        cc_list = [address for address in parse_addresses(";".join(context.cc_list)) if address.lower() not in to_keys]
+        cc_list = [address for address in parse_addresses(";".join(context.cc_list) + ";" + additional_cc) if address.lower() not in to_keys]
         if not to_list:
             raise ValueError(f"{row['机构']} 缺少有效收件人，请先配置联系人")
         items.append({"record": row.to_dict(), "context": context, "to": to_list,
@@ -49,12 +49,15 @@ def recipient_preview(items):
     return rows
 
 
-def send_batch_item(item):
+def build_batch_message(item):
     row = item["record"]
     threshold = item["threshold"]
     result = analyze(row, yellow_threshold=threshold)
-    subject = generate_subject(row, threshold=threshold)
-    body = generate_html_body(row, item["context"], result.summary, result.suggestions, threshold)
+    return (generate_subject(row, threshold=threshold),
+            generate_html_body(row, item["context"], result.summary, result.suggestions, threshold))
+
+def send_batch_item(item):
+    subject, body = build_batch_message(item)
     return send_email(subject, body, item["to"], item["cc"], item["context"])
 
 

@@ -20,3 +20,22 @@ def reset_thresholds(path=None):
         with sqlite3.connect(path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS user_thresholds (level TEXT PRIMARY KEY, value REAL NOT NULL)")
             db.execute("DELETE FROM user_thresholds")
+
+
+def load_tri_thresholds(path=None):
+    path = Path(path or DB_PATH)
+    if not path.exists():
+        return {}
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS tri_thresholds (name TEXT PRIMARY KEY, value REAL NOT NULL)")
+        return dict(db.execute("SELECT name,value FROM tri_thresholds"))
+
+
+def save_tri_thresholds(values, path=None):
+    import math
+    if any(not math.isfinite(float(v)) or float(v)<0 for v in values.values()):
+        raise ValueError("参考阈值无效")
+    path = Path(path or DB_PATH); path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS tri_thresholds (name TEXT PRIMARY KEY, value REAL NOT NULL)")
+        db.executemany("INSERT OR REPLACE INTO tri_thresholds VALUES (?,?)", values.items())

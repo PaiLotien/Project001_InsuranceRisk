@@ -61,23 +61,23 @@ def test_xlsx_rule_per_row(tmp_path):
 
 def test_index_incremental_and_hybrid(kb):
     knowledge, index = kb
-    (knowledge / "a.md").write_text("# 频度\nR008 出险频度恶化")
-    (knowledge / "b.md").write_text("# 费用\n费用率")
+    (knowledge / "a.md").write_text("# 频度\nR008 出险频度恶化", encoding="utf-8")
+    (knowledge / "b.md").write_text("# 费用\n费用率", encoding="utf-8")
     with patch.object(rc, "embed", side_effect=vectors) as embed:
         assert service.rebuild_index()["reembedded"] == 2
         embed.reset_mock()
         assert service.rebuild_index()["reembedded"] == 0
         assert not embed.called
-        (knowledge / "a.md").write_text("# 频度\nR008 出险频度恶化调整")
+        (knowledge / "a.md").write_text("# 频度\nR008 出险频度恶化调整", encoding="utf-8")
         assert service.rebuild_index()["reembedded"] == 1
         found = rc.KnowledgeIndex(index).search("R008", k=1)
         assert found[0]["source"] == "a.md"
 
 
 def test_skill_loader(tmp_path):
-    (tmp_path / "a.md").write_text("---\nname: A\nversion: 1\npriority: 20\n---\n后")
-    (tmp_path / "b.md").write_text("---\npriority: 1\n---\n先")
-    (tmp_path / "c.md").write_text("---\nenabled: false\n---\n禁用")
+    (tmp_path / "a.md").write_text("---\nname: A\nversion: 1\npriority: 20\n---\n后", encoding="utf-8")
+    (tmp_path / "b.md").write_text("---\npriority: 1\n---\n先", encoding="utf-8")
+    (tmp_path / "c.md").write_text("---\nenabled: false\n---\n禁用", encoding="utf-8")
     text, meta = rc.load_skills(tmp_path)
     assert text == "先\n\n后" and len(meta) == 2 and meta[0]["version"] == "1"
 
@@ -218,7 +218,9 @@ def test_health_models_and_hash_staleness(kb, tmp_path, monkeypatch):
     (root / "docs").mkdir(parents=True)
     (root / "config").mkdir()
     monkeypatch.setattr(rc, "ROOT", root)
-    (knowledge / "a.md").write_text("R008")
+    approved = knowledge/"平台规则"/"核心指标口径速查.md"
+    approved.parent.mkdir()
+    approved.write_text("R008", encoding="utf-8")
     with patch.object(rc, "embed", side_effect=vectors):
         service.rebuild_index()
     from unittest.mock import MagicMock
@@ -229,5 +231,7 @@ def test_health_models_and_hash_staleness(kb, tmp_path, monkeypatch):
         opener.return_value.__enter__.return_value = response
         result = service.advisor_health()
         assert result["online"] and result["chat_model"] and result["embed_model"] and not result["stale"]
-        (root / "docs/new.md").write_text("新增文档")
+        (root / "docs/new.md").write_text("新增内部文档", encoding="utf-8")
+        assert not service.advisor_health()["stale"]  # 私有文档不能触发索引
+        approved.write_text("R008 更新",encoding="utf-8")
         assert service.advisor_health()["stale"]

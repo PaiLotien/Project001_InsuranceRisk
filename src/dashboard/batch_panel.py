@@ -31,29 +31,54 @@ def render_batch_status():
 
 
 def render_batch_panel(df, threshold):
-    st.subheader("批量预警通知")
-    signature = batch_signature(df, threshold)
+    st.subheader("统一预警通知")
+    from src.notification.batch import unique_alerts
+    from src.notification.email_sender import is_smtp_available
+    from src.notification.recipient_mapper import _CONFIG_PATH
+    import hashlib
+    candidates = unique_alerts(df).reset_index(drop=True)
+    choices = list(range(len(candidates)))
+    selected = st.multiselect("选择发送范围（单条或多条）", choices, default=choices,
+                              format_func=lambda i: f"{candidates.iloc[i]['机构']} | {candidates.iloc[i]['车型']} | {candidates.iloc[i]['预警等级']}", key="notification_selected")
+    target = candidates.iloc[selected] if selected else candidates.iloc[:0]
+    override = st.text_input("单发收件人（可覆盖默认地址）", disabled=len(selected)!=1, key="notification_override")
+    if len(selected)!=1:
+        override = ""
+    additional_cc = st.text_input("本次追加抄送（逗号或分号分隔）", key="notification_cc")
+    st.caption("正式 SMTP 已配置" if is_smtp_available() else "模拟发送：未配置 SMTP，不投递真实邮件。")
+    config_version = _CONFIG_PATH.stat().st_mtime_ns
+    signature = hashlib.sha256((batch_signature(target, threshold)+override+additional_cc+str(config_version)+str(is_smtp_available())).encode()).hexdigest()
     plan = st.session_state.get("notification_plan")
-    if st.button("查看收件人清单", key="preview_recipients"):
+    if st.button("重新生成清单" if plan else "查看收件人清单", key="preview_recipients", disabled=not selected):
         try:
-            items = prepare_batch(df, threshold)
+            with st.spinner("正在生成收件人清单…"):
+                items = prepare_batch(target, threshold, to_override=override, additional_cc=additional_cc)
             st.session_state["notification_plan"] = {"signature": signature, "items": items, "used": False}
             st.session_state["notification_confirm"] = False
             plan = st.session_state["notification_plan"]
         except (ValueError, OSError) as exc:
+            st.session_state.pop("notification_plan", None)
+            plan = None
             st.error(f"收件人清单生成失败：{exc}")
     valid = plan is not None and plan["signature"] == signature and not plan["used"]
-    if plan is not None:
+    if plan is not None and plan["signature"] == signature:
         preview = recipient_preview(plan["items"])
         recipients = {address for item in plan["items"] for address in [*item["to"], *item["cc"]]}
         branches = {item["record"]["机构"] for item in plan["items"]}
         st.caption(f"本次 {len(preview)} 封通知，覆盖 {len(branches)} 家机构、{len(recipients)} 个收件或抄送地址。合计行不单独发送，每机构车型保留一条；数据变化后须重新准备清单。")
         st.dataframe(present_frame(pd.DataFrame(preview)), hide_index=True, use_container_width=True)
+        with st.expander("邮件正文预览"):
+            from src.notification.batch import build_batch_message
+            i = st.selectbox("预览邮件", range(len(plan["items"])), format_func=lambda i: f"{plan['items'][i]['record']['机构']} | {plan['items'][i]['record']['车型']}")
+            subject, body = build_batch_message(plan["items"][i])
+            st.write(subject)
+            import streamlit.components.v1 as components
+            components.html(body, height=400, scrolling=True)
     confirmed = st.checkbox("已核对本次收件人与抄送清单", key="notification_confirm")
     batch_size = st.number_input("每批发送数量", 1, 50, 5, key="notification_batch_size")
     job = st.session_state.get("notification_job")
     running = job is not None and job.snapshot()["状态"] not in ("已完成", "已终止")
-    if st.button("发送全部预警通知", type="primary", disabled=not(valid and confirmed) or running):
+    if st.button("发送所选预警通知", type="primary", disabled=not(valid and confirmed) or running):
         job = BatchJob(plan["items"], batch_size, sender=send_batch_item)
         st.session_state["notification_job"] = job
         plan["used"] = True

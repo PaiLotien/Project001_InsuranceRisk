@@ -28,10 +28,12 @@ python -m streamlit run src/dashboard/streamlit_app.py
 
 字段来源、许可与缺口详见 [docs/data_sources.md](docs/data_sources.md)。
 
+最新反馈修复说明：[2026-12-23 系统修复记录](docs/release_20261223_team_feedback.md)。
+
 ## 功能
 
 - **监测总览**：全辖预期赔付率 / 成本率、红橙黄预警、待处置、数据质量问题 KPI；风险分布、地区排行或省级地图；一键导出 Excel 报告与打印版。
-- **预警中心**：配置驱动规则引擎（三级阈值黄 / 橙 / 红可在侧栏调整并本机持久化，合计行不参与判级），触发规则可追溯；统计异常分单独展示，不改变预警等级；批量通知需预览并确认收件人。
+- **预警中心**：配置驱动规则引擎（三级阈值黄 / 橙 / 红可在侧栏调整并本机持久化，合计行不参与判级），触发规则可追溯；统计异常分单独展示，不改变预警等级；统计异常与历史趋势同页查看。单条及批量通知统一在通知中心预览并确认收件人。
 - **归因分析**：赔付率三要素对数分解（三项之和等于总变化）、结构 / 自身效应、Adtributor 异常切片，以及单条预警的规则归因与整改建议。
 - **数据质量**：智能校验定位到行与字段、TOP3 问题、DQ001 / DQ002；报表接入与结构识别。
 - **处置跟踪**：新建 → 已确认 → 处置中 → 已关闭，责任人、时限、超时升级留痕。
@@ -55,4 +57,4 @@ ollama create bge-m3-local -f models/Modelfile.bge-m3
 .venv/bin/python scripts/run_advisor_eval.py --n 3
 ```
 
-索引构建时自动同步 `docs/`、`config/` 到知识目录；自维护内容放 `knowledge/` 其他目录，顾问行为约束放 `skills/`。Skill 修改下次提问生效，知识内容修改后重建索引。索引与 GGUF 不提交 git。不需要 torch 或 sentence-transformers；docx 解析可选安装 python-docx，PDF 文本解析需要本机 poppler-utils。Ollama/模型/索引不可用时界面保留规则结果并显示降级提示。
+索引只读取明确批准的业务规则、指标口径、脱敏行业统计和操作指引（见 `src/advisor/rag.py` 白名单）。不再递归复制 `docs/` 或 `config/`，旧索引须重建；不得把内部会议、财务、立项、软著或未经确认的问卷加入知识库。顾问行为约束放 `skills/`。Skill 修改下次提问生效，知识内容修改后重建索引。索引与 GGUF 不提交 git。不需要 torch 或 sentence-transformers；docx 解析可选安装 python-docx，PDF 文本解析需要本机 poppler-utils。Ollama/模型/索引不可用时界面保留规则结果并显示降级提示。

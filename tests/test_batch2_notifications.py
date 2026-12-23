@@ -28,7 +28,7 @@ def test_dry_run_inhibition_grouping_repeat_persistent(tmp_path):
         assert not client.called
         assert dispatch(alerts()[::-1], config=config(), runtime=tmp_path, now=59) == []
         assert len(dispatch(alerts(), config=config(), runtime=tmp_path, now=60)) == 1
-    assert len((tmp_path / "outbox.jsonl").read_text().splitlines()) == 2
+    assert len((tmp_path / "outbox.jsonl").read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_groups_do_not_inhibit_other_batches(tmp_path):

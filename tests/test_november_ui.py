@@ -22,7 +22,7 @@ def test_history_trend_has_seven_dates_and_can_switch_table_and_reset():
     # 本机历史以七个日期的样本注入；界面不再提供内置合成历史。
     with patch("src.dashboard.history_panel.load_history", return_value=_seven_day_history()):
         app = AppTest.from_file(APP, default_timeout=45).run()
-        app.sidebar.radio[0].set_value("监测总览").run()
+        app.sidebar.radio[0].set_value("预警中心").run()
         assert not app.exception
         _check_history(app)
 
@@ -42,16 +42,24 @@ def test_batch_requires_preview_and_confirmation_and_charts_have_headroom():
     app = AppTest.from_file(APP, default_timeout=45).run()
     app.sidebar.radio[0].set_value("预警中心").run()
     assert not app.exception
-    send = next(b for b in app.button if b.label == "发送全部预警通知")
+    # 批量控制已统一到通知中心；预警中心仅保留风险分析。
+    charts = app.get("plotly_chart")
+    for chart in charts:
+        spec = json.loads(chart.proto.spec)
+        if spec["data"] and spec["data"][0].get("type") == "bar":
+            assert spec["data"][0]["cliponaxis"] is False
+            assert spec["layout"]["margin"]["t"] >= 40
+    app.sidebar.radio[0].set_value("预警通知").run()
+    send = next(b for b in app.button if b.label == "发送所选预警通知")
     assert send.disabled
     next(b for b in app.button if b.label == "查看收件人清单").click().run()
     assert not app.exception
     plan = app.session_state["notification_plan"]
     keys = [(item["record"]["机构"], item["record"]["车型"]) for item in plan["items"]]
     assert len(keys) == len(set(keys))
-    assert next(b for b in app.button if b.label == "发送全部预警通知").disabled
+    assert next(b for b in app.button if b.label == "发送所选预警通知").disabled
     next(c for c in app.checkbox if c.label == "已核对本次收件人与抄送清单").check().run()
-    assert not next(b for b in app.button if b.label == "发送全部预警通知").disabled
+    assert not next(b for b in app.button if b.label == "发送所选预警通知").disabled
     # 不点击发送；真实 SMTP 不参与测试。
     charts = app.get("plotly_chart")
     for chart in charts:

@@ -33,6 +33,19 @@ CHAT_MODEL = CFG["chat_model"]
 EMBED_MODEL = CFG["embed_model"]
 CHUNK_CHARS = CFG["chunk_chars"]
 CHUNK_OVERLAP = CFG["chunk_overlap"]
+POLICY_VERSION = "business-only-v1"
+APPROVED_SOURCES = frozenset({
+    "平台规则/三级预警阈值规则.md",
+    "平台规则/核心指标口径速查.md",
+    "平台规则/行业对标数据与口径.md",
+    "平台规则/赔付率三要素归因分解.md",
+    "平台规则/系统业务规则.md",
+    "平台规则/系统操作指引.md",
+})
+
+def approved_source(source):
+    return str(source).replace("\\", "/") in APPROVED_SOURCES
+
 SUPPORTED = {".md", ".txt", ".yaml", ".yml", ".xlsx", ".docx", ".pdf"}
 
 # ---------------------------------------------------------------- 离线保护
@@ -63,12 +76,15 @@ def enforce_local_only() -> list[str]:
 
 # ---------------------------------------------------------------- Ollama
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 def _post(path: str, body: dict, timeout: int = 300):
     if CFG["local_only"]:
-        enforce_local_only()
         from urllib.parse import urlparse
 
         if urlparse(OLLAMA_BASE).hostname not in ("127.0.0.1", "::1", "localhost"):
@@ -226,11 +242,15 @@ def load_document(path: Path) -> list[tuple[str, str]]:
     return []
 
 
-def iter_chunks(kb_dir: Path = KNOWLEDGE_DIR) -> Iterator[dict]:
+def iter_chunks(kb_dir: Path | None = None) -> Iterator[dict]:
+    production = kb_dir is None
+    kb_dir = Path(KNOWLEDGE_DIR if production else kb_dir)
     for path in sorted(kb_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in SUPPORTED or path.name.startswith(("~$", ".")):
             continue
         rel = path.relative_to(kb_dir).as_posix()
+        if production and (not approved_source(rel) or path.is_symlink() or not path.resolve().is_relative_to(kb_dir.resolve())):
+            continue
         for section, text in load_document(path):
             for k, piece in enumerate(_split(text) if path.suffix.lower() != ".xlsx" else [text]):
                 yield {"source": rel, "section": section, "part": k, "text": piece}
@@ -282,11 +302,19 @@ def source_weight(source: str, weights: dict[str, float]) -> float:
 
 
 class KnowledgeIndex:
-    def __init__(self, index_dir: Path = INDEX_DIR):
+    def __init__(self, index_dir: Path | None = None):
+        self.production = index_dir is None
+        index_dir = Path(INDEX_DIR if self.production else index_dir)
         self.dir = index_dir
+        self.meta = json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
+        if self.production and self.meta.get("policy") != POLICY_VERSION:
+            raise FileNotFoundError("旧知识索引未通过业务白名单，请重新构建")
         self.chunks = [json.loads(l) for l in (index_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()]
         self.vecs = np.load(index_dir / "embeddings.npy")
-        self.meta = json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
+        if self.production:
+            keep = [i for i, c in enumerate(self.chunks) if approved_source(c["source"])]
+            self.chunks = [self.chunks[i] for i in keep]
+            self.vecs = self.vecs[keep]
         self.bm25 = BM25([c["section"] + " " + c["text"] for c in self.chunks])
 
     def search(
@@ -299,6 +327,8 @@ class KnowledgeIndex:
         source_weights: dict[str, float] | None = None,
         max_per_source: int | None = None,
     ) -> list[dict]:
+        if not self.chunks:
+            return []
         qv = embed([query], model=self.meta["embed_model"])[0]
         cos = self.vecs @ qv
         lex = self.bm25.scores(query)
@@ -317,7 +347,7 @@ class KnowledgeIndex:
         cap = int(CFG.get("max_per_source") or 0) if max_per_source is None else int(max_per_source or 0)
         hits, seen, per_source = [], set(), Counter()
         for i in order:
-            if cos[i] < min_cos and lex[i] <= 0:
+            if (cos[i] < min_cos if self.production else cos[i] < min_cos and lex[i] <= 0):
                 continue
             # 同一内容在多处镜像（如 业务输入/ 与 项目文档/business_inputs/ 的同一问卷）只保留一条
             text_key = hashlib.sha1(self.chunks[i]["text"].strip().encode("utf-8")).hexdigest()

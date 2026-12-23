@@ -53,7 +53,7 @@ def present_frame(frame):
 
 def metric_explanations():
     root = Path(__file__).resolve().parents[2]
-    metrics = yaml.safe_load((root/'config/metric_definitions.yaml').read_text())['metrics']
+    metrics = yaml.safe_load((root/'config/metric_definitions.yaml').read_text(encoding="utf-8"))['metrics']
     rules = load_alert_config()['rules']; thresholds = configured_thresholds()
     return pd.DataFrame([{'指标':m['name'],'公式或口径':m.get('formula', m.get('description','—')),'单位':m.get('unit') or '—',
         '阈值及作用':'；'.join(f"{r['id']}：{LABELS.get(r['level'],r['level'])}，严格大于{thresholds.get(r['level'],r.get('threshold'))}%" if r['metric']=='预期成本率' else f"{r['id']}：{r.get('description','')}" for r in rules if r.get('enabled',True) and r['metric']==m['name']) or '用于经营分析及规则前置判断',

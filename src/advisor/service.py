@@ -37,24 +37,39 @@ get_index.cache_clear = get_index.clear
 
 
 def sync_knowledge():
-    for source, target in [("docs", "项目文档"), ("config", "配置规则")]:
-        dest = rc.KNOWLEDGE_DIR / target
-        if dest.exists():
+    """仅同步明确批准的业务资料，不递归复制 docs/config。"""
+    import yaml
+    for name in ("项目文档", "配置规则"):
+        dest = rc.KNOWLEDGE_DIR / name
+        if dest.is_dir() and not dest.is_symlink():
             shutil.rmtree(dest)
-        shutil.copytree(rc.ROOT / source, dest)
+    rules = yaml.safe_load((rc.ROOT / "config/alert_rules.yaml").read_text(encoding="utf-8")).get("rules", [])
+    attr = yaml.safe_load((rc.ROOT / "config/attribution_rules.yaml").read_text(encoding="utf-8"))
+    lines = ["# 系统预警规则", "阈值以当前系统计算为准，未确认规则只作参考。"]
+    for rule in rules:
+        if rule.get("enabled", True):
+            lines.append(f"## {rule['id']}\n{rule.get('description', '')}")
+    lines.append("# 车型归因规则（候选核查方向，不是因果结论）")
+    for vehicle, items in attr.get("attribution_rules", {}).items():
+        for rule in items:
+            lines.append(f"## {vehicle} {rule.get('id', '')}\n{rule.get('conclusion', '')}；核查建议：{'；'.join(rule.get('suggestions', []))}")
+    folder = rc.KNOWLEDGE_DIR / "平台规则"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "系统业务规则.md").write_text("\n\n".join(lines), encoding="utf-8")
 
 
 def rebuild_index():
-    if rc.CFG["local_only"]:
-        rc.enforce_local_only()
     sync_knowledge()
     out = rc.INDEX_DIR
     out.mkdir(parents=True, exist_ok=True)
     chunks = list(rc.iter_chunks())
     cache = {}
     if (out / "manifest.json").exists():
-        old = rc.KnowledgeIndex(out)
-        cache = {c["id"]: v for c, v in zip(old.chunks, old.vecs)}
+        try:
+            old = rc.KnowledgeIndex(out)
+            cache = {c["id"]: v for c, v in zip(old.chunks, old.vecs) if old.meta.get("policy") == rc.POLICY_VERSION or rc.approved_source(c["source"])}
+        except (OSError, ValueError, KeyError):
+            cache = {}
     for c in chunks:
         c["embed_text"] = f"{c['source']}｜{c['section']}\n{c['text']}"
         c["id"] = hashlib.sha256((rc.EMBED_MODEL + c["embed_text"]).encode()).hexdigest()
@@ -67,6 +82,8 @@ def rebuild_index():
         c.pop("embed_text")
     manifest = {
         "embed_model": rc.EMBED_MODEL,
+        "policy": rc.POLICY_VERSION,
+        "rule_hashes": {p.name: rc.file_hash(p) for p in (rc.ROOT/"config").glob("*.yaml") if p.name in {"alert_rules.yaml","attribution_rules.yaml"}},
         "chunks": len(chunks),
         "dim": mat.shape[1],
         "reembedded": len(todo),
@@ -74,12 +91,12 @@ def rebuild_index():
         "files": {
             str(p.relative_to(rc.KNOWLEDGE_DIR)): rc.file_hash(p)
             for p in rc.KNOWLEDGE_DIR.rglob("*")
-            if p.is_file() and p.suffix.lower() in rc.SUPPORTED
+            if p.is_file() and rc.approved_source(p.relative_to(rc.KNOWLEDGE_DIR).as_posix())
         },
     }
-    (out / "chunks.jsonl").write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
+    (out / "chunks.jsonl").write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks), encoding="utf-8")
     np.save(out / "embeddings.npy", mat)
-    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     get_index.cache_clear()
     try:
         manifest["cache_purged"] = AnswerCache().purge_except(_cache_version())
@@ -100,12 +117,12 @@ def _clip(text: str, limit: int) -> str:
 def _system_prompt() -> str:
     """system 消息保持固定（与问题、模式无关），让 Ollama 复用前缀 KV 缓存。"""
     skill, _ = rc.load_skills()
-    return skill + "\n引用规则：只引用提供的 [K编号] 或 [系统]。假设分析只采用系统计算结果。"
+    return skill + "\n引用规则：只引用提供的 [K编号]、[系统] 或 [系统查表]。数值、比较方向和预警等级直接使用系统计算结果，不自行计算。费用率没有同口径基准不得判断高低。零赔案或缺少数据时不得推断已发生赔付风险。名词解释只回答定义、公式和业务意义。禁止暴露内部项目、文件路径、人员或财务资料。"
 
 
 def _messages(question, hits, context, history, json_mode, facts=None):
     limit = int(rc.CFG.get("hit_chars", 0) or 0)
-    knowledge = "\n".join(f"[{h['cite']}] {h['source']}｜{h['section']}\n{_clip(h['text'], limit)}" for h in hits)
+    knowledge = "\n".join(f"[{h['cite']}] {source_title(h['source'])}｜{h['section']}\n{_clip(h['text'], limit)}" for h in hits)
     tail = ("\n" + JSON_INSTRUCTION) if json_mode else ""
     lookup = f"\n{LOOKUP_INSTRUCTION}\n{render_facts(facts)}" if facts else ""
     return (
@@ -160,7 +177,7 @@ def _cache_key(question, context, json_mode, k, facts=None):
     model = CALL_OPTIONS.get().get("model") or rc.CHAT_MODEL
     extra = {"k": k or rc.CFG["top_k"], "hit_chars": rc.CFG.get("hit_chars"), "num_predict": rc.CFG["num_predict"],
              "lookup": facts or [], "source_weights": rc.CFG.get("source_weights") or {},
-             "max_per_source": rc.CFG.get("max_per_source")}
+             "max_per_source": rc.CFG.get("max_per_source"), "policy": rc.POLICY_VERSION, "min_cos": rc.CFG.get("min_cos")}
     return make_key(question, context, kb=kb_version(rc.INDEX_DIR), skill=skill_version(rc.SKILLS_DIR),
                     model=model, json_mode=json_mode, extra=extra)
 
@@ -207,7 +224,7 @@ def _model_names(models) -> set[str]:
     return names
 
 
-CACHED_FIELDS = ("raw", "hits", "citations", "invalid_citations", "untraced_numbers", "json", "lookup", "lookup_mismatch")
+CACHED_FIELDS = ("raw", "hits", "citations", "invalid_citations", "untraced_numbers", "json", "lookup", "lookup_mismatch", "citation_status")
 
 
 def _finish(meta, raw, context, question, start, json_mode):
@@ -238,6 +255,10 @@ def _finish(meta, raw, context, question, start, json_mode):
         meta["json"] = data
     meta["citations"] = sorted(cited)
     meta["invalid_citations"] = sorted(cited - valid)
+    meta["citation_status"] = (
+        "引用无效" if meta["invalid_citations"] else
+        "未标注来源" if not cited or (json_mode and not data["evidence"]) else "引用编号有效（仍需业务复核）"
+    )
     pool = question + " " + json.dumps(context, ensure_ascii=False) + " " + " ".join(h["text"] for h in meta["hits"])
     numbers = lambda s: set(re.findall(r"(?<![\w])[-+]?\d+(?:\.\d+)?", re.sub(r"K\d+", "", s)))
     pool += " " + render_facts(facts)
@@ -255,11 +276,17 @@ def _stream(question, context=None, *, history=None, k=None, json_mode=False, us
     def generate():
         start = time.perf_counter()
         pieces = []
-        ctx = hypothesis_context(question, context)
+        from src.advisor.context import concept_question
+        ctx = None if concept_question(question) else hypothesis_context(question, context)
         cache = key = version = None
         try:
-            if rc.CFG["local_only"]:
-                rc.enforce_local_only()
+            from src.advisor.context import deterministic_answer
+            answer = deterministic_answer(question, ctx, json_mode)
+            if answer is not None:
+                raw = json.dumps(answer, ensure_ascii=False) if json_mode else answer
+                _finish(meta, raw, ctx, question, start, json_mode)
+                yield raw
+                return
             if rc.CFG.get("lookup_enabled", True):
                 found = lookup_facts(question, ctx, frame)
                 meta["lookup"], meta["lookup_no_hit"] = found["facts"], found["no_hit"]
@@ -282,7 +309,7 @@ def _stream(question, context=None, *, history=None, k=None, json_mode=False, us
             except FileNotFoundError:
                 meta["index_warning"] = "知识库尚未构建，仅依据系统结果"
             meta["timing"]["retrieval_s"] = round(time.perf_counter() - start, 3)
-            messages = _messages(question, meta["hits"], ctx, history, json_mode, meta["lookup"])
+            messages = _messages(question, meta["hits"], ctx, None if concept_question(question) else history, json_mode, meta["lookup"])
             call = dict(
                 fmt=rc.ANSWER_SCHEMA if json_mode else None,
                 temperature=rc.CFG["temperature"],
@@ -312,7 +339,7 @@ def _stream(question, context=None, *, history=None, k=None, json_mode=False, us
                     meta["timing"]["retried"] = True
             _finish(meta, "".join(pieces), ctx, question, start, json_mode)
             if (cache is not None and key and not meta["invalid_citations"] and not meta["untraced_numbers"]
-                    and not meta["lookup_mismatch"]):
+                    and not meta["lookup_mismatch"] and meta.get("citation_status", "").startswith("引用编号有效")):
                 try:
                     cache.put(key, version, question, {f: meta[f] for f in CACHED_FIELDS if f in meta})
                 except Exception:
@@ -347,8 +374,6 @@ def warmup(timeout: int = 180) -> dict:
     start = time.perf_counter()
     result = {"ok": False}
     try:
-        if rc.CFG["local_only"]:
-            rc.enforce_local_only()
         rc.embed(["预热"], model=rc.EMBED_MODEL)
         messages = [{"role": "system", "content": _system_prompt()}, {"role": "user", "content": "你好"}]
         for _ in rc.chat_stream(messages, num_predict=1, num_ctx=rc.CFG["num_ctx"], timeout=timeout,
@@ -390,8 +415,6 @@ def clear_cache() -> int:
 def advisor_health():
     result = {"online": False, "chat_model": False, "embed_model": False, "stale": True, "manifest": {}}
     try:
-        if rc.CFG["local_only"]:
-            rc.enforce_local_only()
         from urllib.parse import urlparse
 
         if rc.CFG["local_only"] and urlparse(rc.OLLAMA_BASE).hostname not in ("127.0.0.1", "::1", "localhost"):
@@ -402,26 +425,42 @@ def advisor_health():
     except Exception as exc:
         result["error"] = str(exc)
     try:
-        manifest = json.loads((rc.INDEX_DIR / "manifest.json").read_text())
+        manifest = json.loads((rc.INDEX_DIR / "manifest.json").read_text(encoding="utf-8"))
         result["manifest"] = manifest
         current = {
-            str(p.relative_to(rc.KNOWLEDGE_DIR)): rc.file_hash(p)
+            p.relative_to(rc.KNOWLEDGE_DIR).as_posix(): rc.file_hash(p)
             for p in rc.KNOWLEDGE_DIR.rglob("*")
-            if p.is_file() and p.suffix.lower() in rc.SUPPORTED
+            if p.is_file() and rc.approved_source(p.relative_to(rc.KNOWLEDGE_DIR).as_posix())
         }
-        stale = current != manifest["files"] or manifest["embed_model"] != rc.EMBED_MODEL
-        for source, target in [("docs", "项目文档"), ("config", "配置规则")]:
-            expected = {
-                f"{target}/{p.relative_to(rc.ROOT / source)}": rc.file_hash(p)
-                for p in (rc.ROOT / source).rglob("*")
-                if p.is_file() and p.suffix.lower() in rc.SUPPORTED
-            }
-            stale = (
-                stale
-                or any(manifest["files"].get(k) != v for k, v in expected.items())
-                or set(k for k in manifest["files"] if k.startswith(target + "/")) != set(expected)
-            )
+        stale = (current != manifest["files"] or manifest["embed_model"] != rc.EMBED_MODEL
+                 or manifest.get("policy") != rc.POLICY_VERSION
+                 or manifest.get("rule_hashes", {}) != {p.name:rc.file_hash(p) for p in (rc.ROOT/"config").glob("*.yaml") if p.name in {"alert_rules.yaml","attribution_rules.yaml"}})
+        if manifest.get("policy") != rc.POLICY_VERSION:
+            result["manifest"] = {}
         result["stale"] = stale
     except (OSError, KeyError, ValueError):
         pass
     return result
+
+
+def source_title(source):
+    name = str(source).rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    if "规则" in name or name.endswith("口径速查"):
+        return "系统业务规则与指标口径"
+    if "行业" in name:
+        return "公开行业统计与口径"
+    if "归因" in name:
+        return "系统归因方法"
+    if "操作" in name:
+        return "系统操作指南"
+    return "系统业务知识库"
+
+
+def readable_excerpt(text):
+    """仅展示业务文本；去掉工程路径、配置代码及调研问题的来源行。"""
+    lines = []
+    for line in str(text).splitlines():
+        if re.search(r"\.(?:yaml|yml|md|xlsx|py)\b|(?:^|\s)(?:operator|value_ref|source|enabled):|^出处[：:]", line):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip() or "参考系统业务规则；具体指标证据见系统依据。"

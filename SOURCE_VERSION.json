@@ -1,8 +1,8 @@
 {
-  "release_date": "2026-11-09",
-  "release_revision": "feedback_1106",
-  "git_head": "ae67d2a88aff588074d695d8e3ead4f9548e3ce2",
-  "snapshot": "current working tree, including uncommitted changes",
+  "release_date": "2026-12-23",
+  "release_revision": "team_feedback",
+  "git_head": "508a382a534cd5afa69308aefeeb16d2cad5ed59",
+  "snapshot": "feedback fix based on upgrade/v2; base commit shown in git_head",
   "sanitized_files": [
     "config/notification_rules.yaml"
   ]

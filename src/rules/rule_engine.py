@@ -190,7 +190,7 @@ def run_all_rules(
 
     if combinations is None:
         path=Path(__file__).resolve().parents[2]/'config/alert_rules.yaml'
-        combinations=(yaml.safe_load(path.read_text()) or {}).get('combinations',[])
+        combinations=(yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get('combinations',[])
     all_alerts = []
     for rule in rules:
         all_alerts.extend(evaluate_rule(rule,metrics))

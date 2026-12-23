@@ -18,7 +18,7 @@ import streamlit as st
 _PROJECT_ROOT = Path(__file__).parent.parent.parent
 _env_file = _PROJECT_ROOT / ".env"
 if _env_file.exists():
-    with open(_env_file) as _f:
+    with open(_env_file, encoding="utf-8") as _f:
         for _line in _f:
             _line = _line.strip()
             if _line and not _line.startswith("#") and "=" in _line:
@@ -121,7 +121,7 @@ def get_dataset_stats(df: pd.DataFrame) -> dict:
 
 
 # 侧边栏
-NAV_PAGES = ["监测总览", "预警中心", "归因分析", "数据质量", "处置跟踪", "预警通知", "行业对标", "AI 风控顾问", "系统设置"]
+NAV_PAGES = ["监测总览", "数据质量", "预警中心", "归因分析", "预警通知", "处置跟踪", "行业对标", "AI 风控顾问", "系统设置"]
 
 with st.sidebar:
     st.markdown(
@@ -202,14 +202,35 @@ def portfolio_rate(df, metric):
     return float(values.mean()) if values.notna().any() else None
 
 
-def quality_issue_frame(df):
+@st.cache_data(show_spinner=False)
+def validate_raw_quality(raw_records, tolerance):
     from src.validation.schema import validate_frame
+    return validate_frame(pd.DataFrame(raw_records), "主数据", share_tolerance=tolerance)
+
+
+def quality_issue_frame(df):
+    from src.validation.schema import ISSUE_COLUMNS
+    tolerance = st.session_state.get("dq_share_tolerance")
+    if tolerance is not None:
+        raw_records = df.attrs.get("raw_validation_rows", df.to_dict("records"))
+        return validate_raw_quality(raw_records, tolerance)
     issues = df.attrs.get("smart_validation")
     if isinstance(issues, list):
-        issues = pd.DataFrame(issues, columns=["sheet", "row", "column", "rule_id", "severity", "message"])
-    if issues is None:
-        issues = validate_frame(df, "主数据")
-    return issues
+        return pd.DataFrame(issues, columns=ISSUE_COLUMNS)
+    return validate_raw_quality(df.to_dict("records"), None)
+
+
+@st.cache_data(show_spinner=False)
+def cached_evaluation(frame, thresholds_key, config_key, attrs_key):
+    return evaluate_frame(frame, thresholds_key[0])
+
+
+def evaluate_current(frame):
+    import hashlib
+    revisions = tuple((p.name,p.stat().st_mtime_ns) for p in sorted((_PROJECT_ROOT/"config").glob("*.yaml")))
+    cfg = configured_thresholds()
+    attrs_key = hashlib.sha256(repr(frame.attrs).encode()).hexdigest()
+    return cached_evaluation(frame, (st.session_state.get("yellow_alert_threshold",cfg["yellow"]),cfg["orange"],cfg["red"]), revisions, attrs_key)
 
 
 # 通用数据加载
@@ -219,7 +240,7 @@ def get_usable_data() -> tuple[pd.DataFrame, str]:
         if df.empty:
             st.error("未找到车险经营监测数据集，请检查 data/official/brvehins_2011.xlsx。")
             return pd.DataFrame(), ""
-        return evaluate_frame(df, st.session_state.get("yellow_alert_threshold")), OFFICIAL_LABEL
+        return evaluate_current(df), OFFICIAL_LABEL
     if data_source == SOURCE_CHINA:
         return pd.DataFrame(), ""
     uploaded = uploaded_file
@@ -236,6 +257,8 @@ def get_usable_data() -> tuple[pd.DataFrame, str]:
             st.sidebar.error("数据处理异常，请联系维护人员查看程序日志。")
             return pd.DataFrame(), ""
         if not df.empty:
+            if all(c not in df or df[c].isna().all() for c in ("预期赔付率","成本率1","预期成本率")):
+                st.sidebar.warning("文件可能为未填数模板，仅可查看结构与质量缺项。")
             for warning in df.attrs.get("unit_warnings", []):
                 st.sidebar.warning(warning)
             if df.attrs.get("blocks"):
@@ -256,7 +279,7 @@ def get_usable_data() -> tuple[pd.DataFrame, str]:
                 else:
                     st.sidebar.warning(f"上传数据契约：{status}")
                 st.sidebar.caption(message)
-            return evaluate_frame(df, st.session_state.get("yellow_alert_threshold")), f"上传文件：{uploaded.name}"
+            return evaluate_current(df), f"上传文件：{uploaded.name}"
     return pd.DataFrame(), ""
 
 
@@ -298,13 +321,15 @@ def render_home():
     left, right = st.columns([2, 3])
     with left:
         section("风险等级分布")
-        dist = df["预警等级"].value_counts()
+        regional = df[df["机构"].ne("全辖")] if df["机构"].ne("全辖").any() else df
+        dist = regional["预警等级"].value_counts()
+        st.caption(f"地区明细 {len(regional)} 个监测单元；另有 {len(df)-len(regional)} 条全辖汇总，不重复计数。")
         frame = pd.DataFrame([{"等级": LEVEL_LABELS[k], "数量": int(dist.get(k, 0))} for k in ["normal", "yellow", "orange", "red"]])
         fig = px.pie(frame, names="等级", values="数量", hole=0.58, color="等级",
                      color_discrete_map={LEVEL_LABELS[k]: LEVEL_COLORS[k] for k in LEVEL_COLORS})
         fig.update_traces(textinfo="value+percent", sort=False)
         fig.update_layout(template=PLOT_TEMPLATE, height=380, margin=dict(t=30, b=10, l=10, r=10),
-                          annotations=[dict(text=f"{stats['total_records']}<br><span style='font-size:11px'>监测单元</span>", showarrow=False, font=dict(size=20))])
+                          annotations=[dict(text=f"{len(regional)}<br><span style='font-size:11px'>监测单元</span>", showarrow=False, font=dict(size=20))])
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
     with right:
         branches = _risk_by_branch(df)
@@ -334,22 +359,46 @@ def render_home():
                 hide_index=True, use_container_width=True)
 
     c1, c2, c3 = st.columns([1, 1, 4])
-    c1.download_button("一键导出", build_report_xlsx(df, checks=validation_summary(df)), "车险风控报告.xlsx", type="primary", use_container_width=True)
-    c2.download_button("打印版", build_report_html(df, checks=validation_summary(df)), "车险风控报告.html", mime="text/html", use_container_width=True)
+    # 按需生成，避免页面重跑时重复构建报告。
+    import hashlib
+    report_key = hashlib.sha256((df.to_json(force_ascii=False) + issues.to_json(force_ascii=False) +
+                                 str(df.attrs.get("rule_evidence")) + str(configured_thresholds())).encode()).hexdigest()
+    for col, label, extension, builder, mime in (
+        (c1, "一键导出", "xlsx", build_report_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (c2, "打印版", "html", build_report_html, "text/html"),
+    ):
+        key = f"report_{extension}"
+        if col.button(f"生成{label}", key=f"generate_{extension}"):
+            with st.spinner("正在生成报告"):
+                st.session_state[key] = (report_key, builder(df, checks=display_frame(issues)))
+        saved = st.session_state.get(key)
+        if saved and saved[0] == report_key:
+            col.download_button(label, saved[1], f"车险风控报告.{extension}", mime=mime, key=f"download_{extension}")
     from src.rules.rule_engine import load_alert_rules
     c3.caption(f"已启用规则 {sum(r.get('enabled', True) for r in load_alert_rules())} 条；触发情况见预警中心“触发规则”列。"
                "一键导出生成 Excel 报告（概览、预警明细、触发规则、数据质量、阈值说明），打印版为可直接打印的 HTML。")
     if data_source == SOURCE_OFFICIAL:
         note(f"<b>数据来源</b>：{OFFICIAL_SOURCE}。{OFFICIAL_SCOPE} 当前公开数据只有 2011 年一个期间，不生成同比环比。")
 
-    section("经营趋势与历史快照")
-    render_history_panel(df, source_label)
     with st.expander("指标口径与核心公式"):
         st.markdown("ECR（预期成本率）＝ELR（预期赔付率）＋CR1（成本率1）")
         st.markdown("CF（出险频度）＝〔已决案件数＋RBNR（已发生未报案案件数）〕÷承保件数")
         st.markdown("AP（单均保费）＝签单保费÷承保件数；PS（保费占比）＝车型签单保费÷总签单保费")
         st.caption("阈值作用：识别成本、同比及环比风险，组合条件成立时升级。红色采用严格大于边界。")
         show_dataframe(metric_explanations(), hide_index=True)
+
+
+def rule_legend():
+    from src.rules.rule_engine import load_alert_rules
+    with st.expander("规则说明（编号、含义、阈值和等级）"):
+        thresholds = configured_thresholds()
+        rows = []
+        for r in load_alert_rules():
+            limit = thresholds.get(r["level"]) if r.get("metric") == "预期成本率" else r.get("threshold")
+            rows.append({"编号":r["id"], "含义":f"预期成本率严格大于 {limit:g}% 时触发" if r.get("metric")=="预期成本率" and limit is not None else r.get("description",""), "阈值":limit,
+                         "等级":ALERT_LABELS.get(r["level"],r["level"]), "启用":r.get("enabled",True)})
+        rows.append({"编号":"C001","含义":"组合条件成立时升级，以当前系统证据为准","阈值":"组合条件","等级":"依规则","启用":True})
+        show_dataframe(pd.DataFrame(rows),hide_index=True)
 
 
 def render_metrics_table(df, source_label):
@@ -390,7 +439,7 @@ def render_alert_center():
         ("正常", stats["total_records"] - stats["total_alerts"], "件", "", ""),
     ])
     alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
-    tabs = st.tabs(["预警清单", "指标明细", "统计异常", "批量通知"])
+    tabs = st.tabs(["预警清单", "指标明细", "统计异常与历史趋势"])
 
     with tabs[0]:
         if alert_df.empty:
@@ -434,25 +483,20 @@ def render_alert_center():
         render_metrics_table(df, source_label)
 
     with tabs[2]:
-        note("统计异常分（IsolationForest）独立于规则预警，只用于提示数值组合罕见的单元，<b>不改变预警等级</b>。")
+        note("统计异常仅补充规则预警和质量校验，基于预期成本率的同车型偏离；不是因果贡献，不改变业务等级。偏低异常也可能是数据问题。")
         from src.monitoring.anomaly import score_anomalies
-        reference = df.drop_duplicates(['机构', '车型'])
+        reference = df[df["机构"].ne("全辖")].drop_duplicates(["机构","车型"])
+        if reference.empty:
+            reference = df.drop_duplicates(["机构","车型"])
         try:
-            scored = score_anomalies(reference, ['预期成本率'])
-            show_dataframe(scored.rename(columns={'anomaly_score': '异常强度', 'top_metric': '主要敏感指标',
-                                                  'top_metric_contribution': '分数变化', 'metric_explanation': '解释'}),
-                           hide_index=True, use_container_width=True)
+            scored = score_anomalies(reference, ["预期成本率"], group_standardize=True)
+            show_dataframe(scored[["机构","车型","anomaly_score","direction","baseline_scope"]].rename(columns={"anomaly_score":"异常强度","direction":"偏离方向","baseline_scope":"比较基准"}).sort_values("异常强度", ascending=False), hide_index=True)
         except ValueError as exc:
             st.info(f"本次无法执行统计异常分析：{exc}")
-
-    with tabs[3]:
-        if alert_df.empty:
-            st.info("当前没有预警，无需批量通知。")
-        else:
-            from src.dashboard.batch_panel import render_batch_panel
-            render_batch_panel(alert_df, yellow)
-            st.caption("未配置邮件服务时按模拟方式记录；配置 SMTP 后按正式流程投递。发送前须预览并确认收件人清单。")
-
+        section("经营趋势与历史快照")
+        render_history_panel(df, source_label)
+    rule_legend()
+    st.caption("发送通知请前往左侧“预警通知”。")
     st.session_state["alert_df"] = alert_df
     st.session_state["full_df"] = df
 
@@ -473,16 +517,23 @@ def render_quality_page():
 
 def render_quality(df):
     from src.validation.schema import top3
+    tolerance = st.number_input("保费占比容忍误差（百分点）", 0.0, 10.0, st.session_state.get("dq_share_tolerance",1.0), 0.1, key="premium_tolerance")
+    st.session_state["dq_share_tolerance"] = tolerance
     issues = quality_issue_frame(df)
-    tolerance = st.number_input("保费占比容忍误差（百分点）", 0.0, 10.0, 1.0, 0.1, key="premium_tolerance")
-    checks = validation_summary(df, tolerance)
+    raw = pd.DataFrame(df.attrs.get("raw_validation_rows", df.to_dict("records")))
+    checks = issues[issues["rule_id"].eq("DQ001")].copy()
+    from src.validation.schema import rule_coverage
+    coverage = rule_coverage(raw)
+    if not coverage.empty:
+        with st.expander("未执行的规则（缺少适用口径）"):
+            show_dataframe(coverage, hide_index=True)
     errors = int((issues["severity"] == "error").sum()) if not issues.empty else 0
-    failed = int((checks["结果"] != "通过").sum()) if not checks.empty and "结果" in checks else 0
+    failed = len(checks)
     kpi_row([
         ("智能校验问题", len(issues), "项", "orange" if len(issues) else "", "按行列定位"),
         ("其中错误级", errors, "项", "red" if errors else "", ""),
         ("涉及字段", issues["column"].nunique() if not issues.empty else 0, "个", "slate", ""),
-        ("DQ001 未通过机构", failed, "家", "red" if failed else "", f"容忍 ±{tolerance:g} 个百分点"),
+        ("DQ001 未通过分组", failed, "组", "red" if failed else "", f"容忍 ±{tolerance:g} 个百分点"),
     ])
     section("主要三项问题（TOP3）")
     top = top3(issues)
@@ -502,22 +553,21 @@ def render_quality(df):
         view = mask_missing(display_frame(issues))
         st.dataframe(view.style.apply(lambda r: [f"background-color: {sev_color.get(r.get('严重程度'), '')}" if c == "严重程度" else "" for c in r.index], axis=1).format(na_rep="—"),
                      hide_index=True, use_container_width=True, height=300)
-        located = _issue_cells(df, issues)
+        located = _issue_cells(raw, issues)
         if located is not None:
             section("问题单元格高亮")
             frame, marks = located
             st.dataframe(mask_missing(frame).style.apply(lambda col: ["background-color: rgba(192,57,43,0.18); font-weight:600" if (i, col.name) in marks else "" for i in col.index]).format(na_rep="—"),
                          use_container_width=True, height=280)
-    section("DQ001 保费占比合计校验")
+    section("DQ001 保费占比合计校验（与总览、导出同一校验明细）")
     if checks.empty:
-        st.info("当前单表没有可展示的 DQ001 结果；DQ003 默认关闭，DQ002 需同时提供 T2 与 T7。")
+        if "保费占比" in raw and len(raw):
+            st.success("未发现 DQ001 异常分组。")
+        else:
+            st.info("当前没有保费占比列，无法执行 DQ001。")
     else:
-        show_dataframe(checks, use_container_width=True, hide_index=True)
-        details = quality_details(df, checks)
-        if not details.empty:
-            st.markdown("**异常机构参与求和的原始明细**")
-            show_dataframe(details, use_container_width=True, hide_index=True)
-            st.download_button("下载校验异常明细", details.to_csv(index=False).encode("utf-8-sig"), "数据质量异常.csv", "text/csv")
+        show_dataframe(checks, hide_index=True)
+        st.download_button("下载 DQ001 异常明细", display_frame(checks).to_csv(index=False).encode("utf-8-sig"), "数据质量异常.csv", "text/csv")
     st.caption("DQ001 只汇总主表明细，不重复加入细分表或合计行；±1 个百分点暂为参考设置。DQ002 只在同时具备 T2 与 T7 时执行。")
 
 
@@ -530,6 +580,8 @@ def _issue_cells(df, issues):
         index = {str(pos + 2): i for pos, i in enumerate(df.index)}
     marks = set()
     for _, row in issues.iterrows():
+        if pd.isna(row.get("row")):
+            continue
         target = index.get(str(row.get("row")).split(".")[0])
         if target is not None and row.get("column") in df.columns:
             marks.add((target, row["column"]))
@@ -549,6 +601,7 @@ def render_attribution():
         return
 
     render_quantitative(df)
+    rule_legend()
     section("单条预警规则归因")
 
     alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
@@ -595,22 +648,36 @@ def render_attribution():
 
     # ---- 调用新归因引擎 ----
     from src.attribution.simple_attribution import analyze, _match_vehicle_type, get_rules
-    reference = get_rules().get("tri_factor_analysis", {}).get("reference_thresholds", {})
+    from src.config.threshold_store import load_tri_thresholds, save_tri_thresholds
+    reference = {**get_rules().get("tri_factor_analysis", {}).get("reference_thresholds", {}), **load_tri_thresholds()}
     with st.expander("三要素参考阈值设置"):
         frequency_limit = st.number_input("出险频度参考阈值（%）", min_value=0.0,
                                          value=float(reference.get("claim_frequency_percent", 25)), key="tri_frequency")
         premium_limit = st.number_input("单均保费参考阈值（元）", min_value=0.0,
                                        value=float(reference.get("average_premium_yuan", 2000)), key="tri_premium")
+        save_tri_thresholds({"claim_frequency_percent":frequency_limit,"average_premium_yuan":premium_limit})
         st.caption("25% 和 2000 元暂为参考值，未找到已确认的业务口径；可按调研结论调整，不据此宣称同比恶化。")
     yellow_threshold = st.session_state.get("yellow_alert_threshold", configured_thresholds()["yellow"])
-    result = analyze(selected, df, yellow_threshold=yellow_threshold,
+    analysis_row = selected.copy()
+    if data_source == SOURCE_OFFICIAL:
+        st.info("公开巴西数据的单均保费和频度以承保车年为分母、金额为巴西雷亚尔，不适用国内件均阈值。")
+        analysis_row["单均保费_元"] = None
+        analysis_row["累计出险频度"] = None
+    result = analyze(analysis_row, df, yellow_threshold=yellow_threshold,
                      frequency_threshold=frequency_limit, premium_threshold=premium_limit)
 
     # 先展示输入证据，再展示解释，避免将规则推测误认为原始事实。
     from src.attribution.evidence import condition_evidence
     section("原始输入数据")
     st.caption(f"来源：{source_label}；以下为当前加载表的完整记录，非保单原件。预警等级由当前规则引擎重新计算。")
-    show_dataframe(selected.to_frame().T, use_container_width=True, hide_index=True)
+    input_view = selected.to_frame().T
+    if "原表预期成本率" in selected.index:
+        old, new = pd.to_numeric(selected.get("原表预期成本率"), errors="coerce"), pd.to_numeric(selected.get("预期成本率"), errors="coerce")
+        if pd.notna(old) and pd.notna(new) and abs(old-new) > .01:
+            st.warning("表内成本率与公式不一致，系统使用重算值。")
+        else:
+            input_view = input_view.drop(columns=["原表预期成本率"])
+    show_dataframe(input_view, use_container_width=True, hide_index=True)
     st.download_button("下载当前记录 CSV", selected.to_frame().T.to_csv(index=False).encode("utf-8-sig"),
                        file_name="attribution_input.csv", mime="text/csv")
     section("触发条件与归因依据")
@@ -738,8 +805,8 @@ def render_attribution():
                 <tr><td>预期成本率</td><td><strong style="color:{level_color};">{total_cost:.1f}%</strong></td></tr>
                 <tr><td>预期赔付率</td><td>{loss_ratio:.1f}%</td></tr>
                 <tr><td>成本率1</td><td>{cost_ratio:.1f}%</td></tr>
-                <tr><td>出险频度</td><td>{claim_freq if claim_freq else 'N/A'}%</td></tr>
-                <tr><td>单均保费</td><td>{avg_premium if avg_premium else 'N/A'} 元</td></tr>
+                <tr><td>出险频度</td><td>{f'{claim_freq:g}%' if pd.notna(claim_freq) else '—'}</td></tr>
+                <tr><td>单均保费</td><td>{f'{avg_premium:g}（源数据金额）' if pd.notna(avg_premium) else '—'}</td></tr>
             </table>
         </div>
         """, unsafe_allow_html=True)
@@ -757,41 +824,16 @@ def render_attribution():
         # 同车型正常分支对比
         st.divider()
         st.markdown('<div class="ds-section-title">同车型正常分支对比</div>', unsafe_allow_html=True)
-        same_vehicle = df[
-            (df["车型"] == selected["车型"])
-            & (df["机构"] != selected["机构"])
-            & (df["预警等级"] == "normal")
-        ]
-        if not same_vehicle.empty:
-            # 保费规模越大的分支对同车型基准贡献越大，默认使用签单保费加权平均；
-            # 若上传表缺少保费列，再退回简单平均并明确提示。
-            premium_col = next((c for c in ("签单保费_万元", "签单保费") if c in same_vehicle.columns), None)
-            if premium_col:
-                weights = pd.to_numeric(same_vehicle[premium_col], errors="coerce").fillna(0)
-                if weights.sum() > 0:
-                    avg_normal_cost = float((same_vehicle["预期成本率"] * weights).sum() / weights.sum())
-                    avg_normal_loss = float((same_vehicle["预期赔付率"] * weights).sum() / weights.sum())
-                    peer_method = f"签单保费加权平均（{premium_col}）"
-                else:
-                    avg_normal_cost = same_vehicle["预期成本率"].mean()
-                    avg_normal_loss = same_vehicle["预期赔付率"].mean()
-                    peer_method = "简单平均（保费权重无有效值）"
-            else:
-                avg_normal_cost = same_vehicle["预期成本率"].mean()
-                avg_normal_loss = same_vehicle["预期赔付率"].mean()
-                peer_method = "简单平均（缺少保费列）"
-            st.markdown(f"""
-            <div style="background:#f3faf6;border:1px solid #cfe7d8;
-                        border-radius:8px;padding:14px;font-size:0.8rem;color:#334155;">
-                <strong style="color:#2f855a;">正常分支基准</strong> ({len(same_vehicle)} 个分支，{peer_method})<br/>
-                预期成本率: <strong style="color:#2f855a;">{avg_normal_cost:.1f}%</strong>
-                （本分支: <span style="color:{level_color};">{total_cost:.1f}%</span>）<br/>
-                预期赔付率: <strong>{avg_normal_loss:.1f}%</strong>
-                （本分支: {loss_ratio:.1f}%）
-            </div>
-            """, unsafe_allow_html=True)
+        from src.advisor.context import monitoring_context
+        comparisons = monitoring_context(df, selected)
+        count = comparisons.get("同车型正常对比分支数", 0)
+        peer_rows = [{"指标":k.removeprefix("同车型正常分支").split("（")[0], "同口径基准与差异":v}
+                     for k,v in comparisons.items() if k.startswith("同车型正常分支")]
+        if peer_rows:
+            st.caption(f"正常同车型分支 {count} 家，剔除全辖与本机构；每项指标仅使用有效保费权重。")
+            show_dataframe(pd.DataFrame(peer_rows), hide_index=True)
         else:
-            st.caption("该车型在其他分支无正常数据可对比")
+            st.caption("该车型无可比较的正常分支或缺少有效保费权重。")
 
     # ---- 批量归因摘要 ----
     st.divider()
@@ -944,288 +986,38 @@ def render_upload_and_sheets():
 
 # 页面：预警通知
 def render_notification_center():
-    from src.alerts.lifecycle import AlertLifecycle, STATES
-    from src.notification.channels import dispatch
-    import time
-
+    page_title("预警通知", "单条与批量统一通知 · 核对收件人后发送")
+    render_batch_status()
     df, source_label = get_usable_data()
-    with st.expander("多渠道推送演练（企业微信 / 钉钉 / 飞书 / 邮件）"):
-        batch = st.text_input("推送批次", "手工批次", key="dispatch_batch")
-        if st.button("多渠道推送演练（不发送）", key="dispatch_dry_run"):
-            alerts = [
-                {"branch": r.get("机构", "全辖"), "batch": batch, "object": r.get("车型", ""), "level": r["预警等级"]}
-                for _, r in df.iterrows()
-                if r.get("预警等级") in ("yellow", "orange", "red")
-            ]
-            import yaml
-
-            config = yaml.safe_load(
-                (Path(__file__).resolve().parents[2] / "config/notification_rules.yaml").read_text()
-            )["delivery"]
-            config["dry_run"] = True
-            st.write(dispatch(alerts, config=config))
-        st.caption("演练只生成本机推送记录，不调用任何外部渠道。处置单的新建与流转见“处置跟踪”。")
-        alert_ref = st.text_input("关联预警（机构/批次/车型/规则）")
-        owner = st.text_input("责任人")
-        hours = st.number_input("处置时限（小时）", min_value=1, value=24)
-        if st.button("新建处置单"):
-            try:
-                st.write(AlertLifecycle().create(owner, time.time() + hours * 3600, alert_ref=alert_ref))
-            except ValueError as exc:
-                st.error(str(exc))
-        ident = st.text_input("处置单 ID")
-        state = st.selectbox("下一状态", STATES[1:])
-        note = st.text_input("处置记录")
-        if st.button("更新处置状态"):
-            try:
-                st.write(AlertLifecycle().transition(ident, state, note))
-            except (ValueError, KeyError) as exc:
-                st.error(str(exc))
-        if st.button("检查超时升级"):
-            st.write({"本次升级数": AlertLifecycle().escalate_overdue()})
-
-    # SMTP 状态（提前定义，f-string 要用）
-    from src.notification.email_sender import is_smtp_available
-
-    smtp_available = False
-    mode_badge = (
-        '<span style="display:inline-block;background:rgba(74,222,128,0.12);color:#2f855a;'
-        "border:1px solid rgba(74,222,128,0.2);border-radius:6px;padding:2px 10px;"
-        'font-size:0.75rem;font-weight:600;">SMTP 实时</span>'
-        if smtp_available
-        else '<span style="display:inline-block;background:rgba(251,191,36,0.10);color:#9a7b12;'
-        "border:1px solid rgba(251,191,36,0.15);border-radius:6px;padding:2px 10px;"
-        'font-size:0.75rem;font-weight:600;">模拟模式</span>'
-    )
-    page_title("预警通知", "预警分发 · 收件人匹配 · 邮件生成")
-    st.markdown(f"通知模式：{mode_badge}", unsafe_allow_html=True)
-
     if df.empty:
-        st.warning("请选择数据来源。")
+        no_data_hint()
         return
-
-    alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
-    if alert_df.empty:
-        st.success("当前没有预警，无需发送通知。")
+    alerts = df[df["预警等级"].isin(["red","orange","yellow"])]
+    if alerts.empty:
+        st.success("当前没有预警，无需通知。")
         return
-
-    from src.notification.recipient_mapper import (
-        format_recipient_list,
-        get_notification_context,
-    )
-    from src.notification.email_templates import generate_html_body, generate_subject
-    from src.notification.email_sender import clear_send_history, get_send_history, send_email
-
-    col_left, col_right = st.columns([3, 2])
-
-    with col_left:
-        section("选择预警记录")
-
-        quick_col1, quick_col2 = st.columns(2)
-        with quick_col1:
-            level_filter = st.selectbox("预警等级", ["红色预警", "橙色预警", "黄色预警", "全部"], key="nc_level")
-        with quick_col2:
-            branch_filter = st.selectbox("机构", ["全部"] + sorted(alert_df["机构"].unique().tolist()), key="nc_branch")
-
-        candidate = alert_df.copy()
-        if level_filter != "全部":
-            level_map = {"红色预警": "red", "橙色预警": "orange", "黄色预警": "yellow"}
-            candidate = candidate[candidate["预警等级"] == level_map[level_filter]]
-        if branch_filter != "全部":
-            candidate = candidate[candidate["机构"] == branch_filter]
-
-        if candidate.empty:
-            st.info("没有匹配的预警记录。")
-            return
-
-        alert_options = []
-        for _, row in candidate.iterrows():
-            alert_options.append(
-                f"{row['机构']} | {row['车型']} | 预期成本率={row['预期成本率']:.1f}% | 预期赔付率={row['预期赔付率']:.1f}%"
-            )
-
-        selected_idx = st.selectbox(
-            "选择预警记录",
-            range(len(alert_options)),
-            format_func=lambda i: alert_options[i],
-            key="nc_alert_select",
-        )
-        selected = candidate.iloc[selected_idx]
-
-        ctx = get_notification_context(selected)
-
-        # 地址编辑先于邮件模板生成，确保预览和实际投递对象一致。
-        from src.notification.address_input import parse_addresses
-
-        with col_right:
-            section("收件邮箱")
-            manual_to = st.text_area("收件人", key="nc_manual_to")
-            manual_cc = st.text_area("抄送（可选）", key="nc_manual_cc")
-            address_error = ""
-            try:
-                edited_to = parse_addresses(manual_to)
-                edited_cc = [a for a in parse_addresses(manual_cc) if a.lower() not in {x.lower() for x in edited_to}]
-                if not edited_to:
-                    address_error = "请填写至少一个收件邮箱。"
-            except ValueError as exc:
-                edited_to, edited_cc = [], []
-                address_error = str(exc)
-            if address_error:
-                st.warning(address_error)
-            # 替换本次上下文，绝不追加配置文件中的默认收件人。
-            ctx.override_addresses(edited_to, edited_cc)
-
-        loss_ratio = selected["预期赔付率"]
-        cost_ratio = selected["成本率1"]
-        total_cost = selected["预期成本率"]
-        is_loss_driven = loss_ratio > cost_ratio
-        driver_text = "赔付驱动" if is_loss_driven else "费用驱动"
-        yellow_threshold = st.session_state.get("yellow_alert_threshold", configured_thresholds()["yellow"])
-        attribution_summary = (
-            f"【{driver_text}】{selected['机构']} · {selected['车型']} "
-            f"预期成本率 {total_cost:.1f}%，主要由"
-            f"{'预期赔付率' if is_loss_driven else '成本率1'} "
-            f"（{'%.1f' % (loss_ratio if is_loss_driven else cost_ratio)}%）贡献。"
-            f"较黄色阈值 {yellow_threshold:g}% 偏离 {total_cost - yellow_threshold:+.1f} 个百分点。"
-        )
-
-        suggestions = (
-            [
-                "下钻分析出险频度和案均赔款",
-                "检查该机构和车型的核保政策",
-                "按新续转维度排查逆选择",
-            ]
-            if is_loss_driven
-            else [
-                "检查该车型的市场费用率",
-                "评估渠道费用政策调整空间",
-                "对比同类机构的费用率",
-            ]
-        )
-        if selected.get("累计出险频度", 0) > 25:
-            suggestions.append(f"出险频度 {selected['累计出险频度']:.1f}% 偏高，建议复核核保质量")
-
-        subject = generate_subject(selected, threshold=yellow_threshold)
-        html_body = generate_html_body(
-            selected,
-            context=ctx,
-                    
-            attribution_summary=attribution_summary,
-            suggestions=suggestions,
-            threshold=yellow_threshold,
-        )
-
-        st.divider()
-        section("邮件预览")
-
-        st.markdown(
-            f"""
-        <div class="irds-card">
-            <strong style="color:#334155;font-size:0.8rem;">邮件主题</strong><br/>
-            <span style="font-size:0.9rem;color:#1f2937;">{subject}</span>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-        with st.container(border=True):
-            st.components.v1.html(html_body, height=700, scrolling=True)
-
-    with col_right:
-        section("收件人")
-
-        recipients_data = format_recipient_list(ctx)
-        role_labels = {
-            "branch_manager": "机构负责人",
-            "deputy_gm": "分管负责人",
-            "hq_operations": "总部运营",
-            "hq_director": "总部负责人",
-        }
-        for rd in recipients_data:
-            role_display = role_labels.get(rd["角色"], rd["角色"])
-            st.markdown(
-                f"""
-            <div class="ds-info-card" style="margin-bottom:8px;padding:12px 14px;">
-                <strong style="color:#1f2937;">{rd["姓名"]}</strong><br/>
-                <span style="font-size:0.75rem;color:{TEXT_MUTED};">{role_display} — {rd["职务"]}</span><br/>
-                <span style="font-size:0.75rem;color:{ACCENT};">{rd["邮箱"]}</span>
-            </div>
-            """,
-                unsafe_allow_html=True,
-            )
-
-        st.divider()
-        section("通知规则")
-
-        st.markdown(
-            f"""
-        <div class="irds-card" style="font-size:0.85rem;">
-            <strong style="color:#b45309;">{ctx.escalation_description}</strong><br/><br/>
-            <strong>优先级：</strong>{ctx.priority}<br/>
-            <strong>响应时限：</strong>{ctx.response_hours} 小时内<br/>
-            <strong>涉及部门：</strong>{ctx.department}
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-        st.divider()
-        section("发送操作")
-
-        if st.button("模拟发送（不真实投递）", type="primary", use_container_width=True, disabled=bool(address_error)):
-            with st.spinner("正在发送……"):
-                record = send_email(
-                    subject=subject,
-                    body=html_body,
-                    to_list=edited_to,
-                    cc_list=edited_cc,
-                    context=ctx,
-                    dry_run=True,
-                )
-            if record.status == "success":
-                st.success(f"邮件发送成功！(模拟)")
-                st.markdown(f"""
-                **发送编号**：`{record.send_id}`
-                **时间**：{record.timestamp}
-                **收件人**：{", ".join(record.recipients)}
-                **模式**：模拟
-                **状态**：成功
-                """)
-            else:
-                st.error(f"发送失败 (模拟): {record.error_message}")
-
-        if st.button("清空发送记录", use_container_width=True):
-            clear_send_history()
-            st.rerun()
-
-    st.divider()
-    section("发送记录")
-
+    from src.dashboard.batch_panel import render_batch_panel
+    render_batch_panel(alerts, configured_thresholds()["yellow"])
+    from src.notification.email_sender import get_send_history
     history = get_send_history()
     if history:
-        history_data = []
-        for h in history:
-            history_data.append(
-                {
-                    "发送编号": h.send_id,
-                    "时间": h.timestamp,
-                    "模式": "模拟" if h.mode == "mock" else "邮件服务",
-                    "主题": h.subject[:60] + ("..." if len(h.subject) > 60 else ""),
-                    "收件人数": len(h.recipients),
-                    "状态": "成功" if h.status == "success" else f"失败：{h.error_message}",
-                }
-            )
-        show_dataframe(pd.DataFrame(history_data), use_container_width=True, hide_index=True)
-    else:
-        st.info("暂无发送记录。选择预警并填写收件邮箱后即可生成模拟发送记录。")
-
-    st.caption(f"数据来源：{source_label}")
+        section("发送记录")
+        show_dataframe(pd.DataFrame(history), hide_index=True)
+    with st.expander("多渠道推送演练（仅本机记录，不发送）"):
+        if st.button("生成多渠道演练记录"):
+            import yaml
+            from src.notification.channels import dispatch
+            cfg = yaml.safe_load((_PROJECT_ROOT/"config/notification_rules.yaml").read_text(encoding="utf-8"))["delivery"]
+            cfg["dry_run"] = True
+            items = [{"branch":r["机构"],"batch":"本机演练","object":r["车型"],"level":r["预警等级"]} for _,r in alerts.iterrows()]
+            show_dataframe(pd.DataFrame(dispatch(items,config=cfg)), hide_index=True)
+    st.caption(f"数据来源：{source_label}；处置单管理见处置跟踪。")
 
 
 # AI 风控顾问
 
 def render_ai_advisor():
-    from src.advisor.context import build_alert_context
+    from src.advisor.context import verified_context, monitoring_context
     from src.advisor.service import advisor_health, rebuild_index, stream_advisor, ask_advisor, cache_stats, clear_cache
     from src.advisor import rag
 
@@ -1274,57 +1066,91 @@ def render_ai_advisor():
         range(len(alerts)),
         format_func=lambda i: f"{alerts.iloc[i]['机构']} | {alerts.iloc[i]['车型']}",
     )
-    context = build_alert_context(alerts.iloc[idx].to_dict(), configured_thresholds(), source_label=source_label)
+    import re
+    from src.advisor.cache import data_fingerprint
+    from src.advisor.archive import ExplanationArchive
+    from src.advisor.service import source_title, readable_excerpt
+    from src.alerts.lifecycle import AlertLifecycle
+    row = alerts.iloc[idx].to_dict()
+    context = verified_context(row, configured_thresholds(), monitoring_context(df, row), source_label)
     show_dataframe(pd.DataFrame(context.items(), columns=["系统依据", "值"]), hide_index=True)
+    case_ref = f"{row.get('机构')}/{row.get('车型')}/{row.get('触发规则') or row.get('预警等级')}"
+    ref = f"{case_ref}/{row.get('统计日期', row.get('期间', '未标注期间'))}/{source_label}"
+    fingerprint = data_fingerprint(context)
+    archive = ExplanationArchive()
+    clean = lambda value: re.sub(r"\[(K\d+|系统查表|系统)\]", "", str(value))
 
     def show_meta(meta):
+        if meta.get("error"):
+            st.warning("本次模型调用未完成。")
+        else:
+            status = meta.get("citation_status", "未标注来源")
+            st.info(f"溯源校验：{status}")
+        if meta.get("index_warning"):
+            st.caption(meta["index_warning"])
         with st.expander("引用的知识片段"):
-            for hit in meta["hits"]:
-                st.write(f"[{hit['cite']}] {hit['source']}｜{hit['section']}｜{hit['cos']}")
-                st.text(hit["text"])
-        if meta["invalid_citations"]:
-            st.warning("有引用无法对应，请人工核对")
+            for hit in meta.get("hits", []):
+                st.markdown(f"**{source_title(hit['source'])}（{hit.get('cite','')}）**")
+                st.markdown(readable_excerpt(hit["text"]))
         if meta.get("lookup"):
             with st.expander("系统查表结果"):
                 for fact in meta["lookup"]:
-                    st.write(f"{fact['label']}：{fact['value']}（{fact['source']}）")
-        if meta["untraced_numbers"] or meta.get("lookup_mismatch"):
-            st.warning("有数字与系统查表或计算结果不一致，请以系统结果为准")
-        timing = meta["timing"]
+                    st.write(f"{fact['label']}：{fact['value']}（系统查表）")
+        if meta.get("untraced_numbers") or meta.get("lookup_mismatch"):
+            st.warning("有数字未通过校验，请以系统结果为准")
+        timing = meta.get("timing", {})
         label = "缓存命中" if meta.get("cached") else f"首字 {timing.get('ttft_s', '-')} 秒"
-        st.caption(f"用时：{timing.get('total_s', '-')} 秒（{label}）；模型：{rag.CHAT_MODEL}")
+        st.caption(f"用时：{timing.get('total_s', '-')} 秒（{label}）")
 
     if st.button("生成预警解读"):
-        result = ask_advisor("请解释这条预警的原因并给出核查建议", context, json_mode=True)
+        with st.spinner("正在生成规则证据解读…"):
+            result = ask_advisor("请解释这条预警的原因并给出核查建议", context, json_mode=True, frame=df)
         if result.get("error"):
             st.error(result["error"])
         else:
-            data = result["json"]
-            if data["refused"]:
-                st.info("顾问拒答：请核对问题范围与依据")
-            for label, key in [
-                ("结论", "answer"),
-                ("依据", "evidence"),
-                ("建议", "suggestions"),
-                ("待核查", "uncertainty"),
-            ]:
-                st.markdown("**" + label + "**")
-                st.write(data[key])
+            archive.save(ref, fingerprint, result)
+            lifecycle = AlertLifecycle()
+            for case in lifecycle.list_cases():
+                if case.get("alert_ref") == case_ref and case["status"] not in ("已关闭", "已作废"):
+                    lifecycle.append_note(case["id"], f"AI 解读已归档（{fingerprint}），请在顾问页查看。")
         show_meta(result)
-    key = f"advisor_history_{idx}_{source_label}"
+    records = archive.list(ref)
+    if records:
+        selected = st.selectbox("历史解读", range(len(records)), format_func=lambda i: records[i][0] + ("（当前数据）" if records[i][0] == fingerprint else "（历史数据）"))
+        result = records[selected][2]
+        data = result["json"]
+        st.markdown("**结论**")
+        st.markdown(clean(data["answer"]))
+        lines = [clean(data["answer"])]
+        for label, field in (("依据","evidence"),("建议","suggestions"),("待核查","uncertainty")):
+            st.markdown("**" + label + "**")
+            lines.append("## " + label)
+            for value in data[field]:
+                line = value["claim"] + "（来源：" + value["source"] + "）" if isinstance(value, dict) else clean(value)
+                st.markdown("- " + line)
+                lines.append("- " + line)
+        show_meta(result)
+        st.download_button("导出解读", "\n".join(lines), "预警解读.md", "text/markdown")
+
+    key = f"advisor_history_{fingerprint}"
     history = st.session_state.setdefault(key, [])
+    if st.button("清空当前对话"):
+        history.clear()
     for message in history:
         with st.chat_message(message["role"]):
-            st.write(message["content"])
+            st.markdown(clean(message["content"]))
     question = st.chat_input("输入你的问题……")
     if question:
         with st.chat_message("user"):
             st.write(question)
         with st.chat_message("assistant"):
-            iterator, meta = stream_advisor(question, context, history=history, frame=df)
-            answer = st.write_stream(iterator)
-            show_meta(meta)
-        history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
+            with st.spinner("正在核对系统数据及本地业务知识…"):
+                result = ask_advisor(question, context, history=history, frame=df, use_cache=not history)
+            answer = result.get("error") or result.get("raw", "")
+            st.markdown(clean(answer))
+            show_meta(result)
+        if not result.get("error"):
+            history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
 
 
 # 页面：处置跟踪
@@ -1386,7 +1212,8 @@ else:
 try:
     from src.advisor.service import start_warmup
 
-    start_warmup()
+    if page == "AI 风控顾问":
+        start_warmup()
 except Exception:
     pass
 

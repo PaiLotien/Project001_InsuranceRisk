@@ -9,10 +9,21 @@ LEVELS = {AlertLevel.YELLOW: 'yellow', AlertLevel.ORANGE: 'orange', AlertLevel.R
 ORDER = {'normal': 0, 'yellow': 1, 'orange': 2, 'red': 3}
 
 def evaluate_frame(frame, yellow_threshold=None):
+    from src.validation.schema import validate_frame
+    frame = frame.copy()
+    if "来源行" not in frame and "来源行号" not in frame:
+        frame["来源行"] = range(2, len(frame) + 2)
+    # 在剔除合计、重算派生率之前校验；上传路径与内置数据统一。
+    issues = frame.attrs.get("smart_validation")
+    if issues is None:
+        issues = validate_frame(frame, "主数据").to_dict("records")
+    raw = frame.attrs.get("raw_validation_rows", frame.to_dict("records"))
     out = detail_frame(apply_alert_rules(frame, yellow_threshold))
+    out.attrs["smart_validation"] = issues
+    out.attrs["raw_validation_rows"] = raw
     source = detail_frame(pd.DataFrame(frame.attrs.get('all_periods', frame.to_dict('records'))))
     cells = []
-    aliases = {'签单保费_万元': '签单保费', '单均保费_元': '单均保费', '累计出险频度': '出险频度'}
+    aliases = {'签单保费_万元': '签单保费', '单均保费_元': '单均保费', '案均赔款_元': '案均赔款', '累计出险频度': '出险频度'}
     metrics = {'预期成本率','预期赔付率','成本率1','单均保费','出险频度','案均赔款','满期保费','满期进度','签单保费'}
     for _, row in source.iterrows():
         if row.get('表类型', '主表') != '主表': continue

@@ -6,7 +6,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-from src.alerts.lifecycle import STATES, AlertLifecycle
+from src.alerts.lifecycle import STATES, TERMINAL, AlertLifecycle
 from src.dashboard.theme import kpi_row, note, page_title, section
 from src.dashboard.export import present_frame
 
@@ -17,7 +17,7 @@ def _fmt(ts):
 
 def open_case_count():
     try:
-        return sum(1 for c in AlertLifecycle().list_cases() if c["status"] != "已关闭")
+        return sum(1 for c in AlertLifecycle().list_cases() if c["status"] not in TERMINAL)
     except Exception:
         return 0
 
@@ -25,15 +25,16 @@ def open_case_count():
 def render_cases(alert_df=None):
     page_title("处置跟踪", "预警处置闭环 · 责任到人 · 超时升级")
     lifecycle = AlertLifecycle()
+    lifecycle.check_and_notify()
     cases = lifecycle.list_cases()
     now = time.time()
-    open_cases = [c for c in cases if c["status"] != "已关闭"]
+    open_cases = [c for c in cases if c["status"] not in TERMINAL]
     overdue = [c for c in open_cases if c["deadline"] < now]
     kpi_row([
         ("处置单总数", len(cases), "件", "slate", ""),
-        ("待处置", len(open_cases), "件", "orange" if open_cases else "", "新建、已确认、处置中"),
+        ("未结案（含处置中）", len(open_cases), "件", "orange" if open_cases else "", "新建、已确认、处置中"),
         ("已超时", len(overdue), "件", "red" if overdue else "", "超过处置时限且未关闭"),
-        ("已关闭", len(cases) - len(open_cases), "件", "", ""),
+        ("关闭 / 作废", len(cases) - len(open_cases), "件", "", ""),
     ])
 
     left, right = st.columns([3, 2])
@@ -46,11 +47,21 @@ def render_cases(alert_df=None):
                 "责任人": c["owner"],
                 "状态": c["status"],
                 "处置时限": _fmt(c["deadline"]),
-                "是否超时": "是" if c["status"] != "已关闭" and c["deadline"] < now else "否",
+                "是否超时": "是" if c["status"] not in TERMINAL and c["deadline"] < now else "否",
                 "已升级": "是" if c["escalated"] else "否",
                 "最近记录": c["records"][-1].get("note", "") if c["records"] else "",
             } for c in cases])
-            st.dataframe(present_frame(table), hide_index=True, use_container_width=True, height=360)
+            status_filter = st.multiselect("按状态筛选", sorted(table["状态"].unique()))
+            owner_filter = st.text_input("按责任人或预警关键词筛选")
+            if status_filter:
+                table = table[table["状态"].isin(status_filter)]
+            if owner_filter:
+                table = table[table["责任人"].str.contains(owner_filter, regex=False) | table["关联预警"].str.contains(owner_filter, regex=False)]
+            limit = st.selectbox("每页条数",[20,50,100])
+            page_count = max(1,(len(table)+limit-1)//limit)
+            page_no = st.number_input("页码",1,page_count,1)
+            st.dataframe(present_frame(table.iloc[(page_no-1)*limit:page_no*limit]), hide_index=True, use_container_width=True, height=360)
+            st.download_button("导出处置单", table.to_csv(index=False).encode("utf-8-sig"), "处置跟踪.csv", "text/csv")
         else:
             st.info("暂无处置单。可在右侧根据预警新建。")
     with right:
@@ -61,9 +72,11 @@ def render_cases(alert_df=None):
         alert_ref = st.selectbox("关联预警", options, key="case_alert_ref") if options else st.text_input("关联预警（机构/车型/规则）", key="case_alert_ref_text")
         owner = st.text_input("责任人", key="case_owner")
         hours = st.number_input("处置时限（小时）", min_value=1, value=24, key="case_hours")
+        supervisor = st.text_input("超时升级上级邮箱（选填）",key="case_supervisor")
+        auto_notice = st.checkbox("确认上述邮箱，并在超时后自动通知",key="case_auto_notice")
         if st.button("新建处置单", type="primary", key="case_create"):
             try:
-                ident = lifecycle.create(owner, time.time() + hours * 3600, alert_ref=alert_ref or "")
+                ident = lifecycle.create(owner, time.time() + hours * 3600, alert_ref=alert_ref or "", supervisor_email=supervisor, auto_escalation=auto_notice)
                 st.success(f"已新建处置单 {ident[:8]}")
                 st.rerun()
             except ValueError as exc:
@@ -84,11 +97,50 @@ def render_cases(alert_df=None):
                 st.rerun()
             except (ValueError, KeyError) as exc:
                 st.error(str(exc))
+        with st.expander("补充记录、改派、改期、回退或作废"):
+            change = st.selectbox("操作", ["追加记录","改派","改期","回退","作废"], key="case_change")
+            reason = st.text_input("变更原因或处置结论", key="case_reason")
+            new_owner = st.text_input("新责任人", current["owner"], key="case_new_owner") if change=="改派" else None
+            hours = st.number_input("新的剩余时限（小时）", min_value=1, value=24, key="case_new_hours") if change=="改期" else None
+            confirmed = st.checkbox("确认本次变更", key="case_change_confirm")
+            if st.button("保存变更", disabled=not confirmed):
+                try:
+                    lifecycle.revise(ident,reason,owner=new_owner,deadline=time.time()+hours*3600 if hours else None,
+                                     rollback=change=="回退",void=change=="作废")
+                    st.rerun()
+                except (ValueError,KeyError) as exc:
+                    st.error(str(exc))
         with st.expander("处置轨迹"):
             st.dataframe(present_frame(pd.DataFrame([{**r, "at": _fmt(r["at"])} for r in current["records"]]).rename(
                 columns={"status": "状态", "at": "时间", "note": "记录", "owner": "责任人"})), hide_index=True, use_container_width=True)
     else:
         st.caption("当前没有未关闭的处置单。")
+    closed = [c for c in cases if c["status"] in TERMINAL]
+    if closed:
+        with st.expander("已结案历史"):
+            labels = {c["id"]:f"{c['id'][:8]} · {c['status']} · {c.get('alert_ref','')}" for c in closed}
+            chosen = st.selectbox("历史处置单",list(labels),format_func=labels.get)
+            st.dataframe(present_frame(pd.DataFrame(lifecycle.get(chosen)["records"])),hide_index=True)
+    @st.fragment(run_every="60s")
+    def monitor():
+        count = lifecycle.check_and_notify()
+        st.caption(f"处置时限自动检查中（每分钟，当前新增升级 {count} 件）；关闭应用后不会继续运行。")
+    monitor()
     if st.button("检查超时并升级", key="case_escalate"):
-        st.success(f"本次升级 {lifecycle.escalate_overdue()} 件")
-    note("状态按 新建 → 已确认 → 处置中 → 已关闭 顺序流转，每次流转须填写处置记录；超时未关闭的处置单可一键升级并留痕。数据保存在本机 data/runtime/irds.db。")
+        st.success(f"本次升级 {lifecycle.check_and_notify()} 件")
+    notices = lifecycle.escalation_notices()
+    if notices:
+        section("超时升级通知待办")
+        st.dataframe(present_frame(pd.DataFrame(notices).assign(at=lambda x:x["at"].map(_fmt)).rename(columns={"case_id":"处置单号","at":"升级时间","recipient":"上级收件人","status":"通知状态"})), hide_index=True)
+        pending=[n for n in notices if n["status"]=="待核对上级收件人"]
+        if pending:
+            chosen=st.selectbox("选择待确认升级通知",range(len(pending)),format_func=lambda i:pending[i]["case_id"][:8])
+            entry=pending[chosen]
+            address=st.text_input("上级收件邮箱",entry["recipient"],key="escalation_address")
+            confirmed=st.checkbox("已核对升级通知收件人",key="escalation_confirm")
+            if st.button("发送升级通知",disabled=not confirmed):
+                try:
+                    st.success(lifecycle.send_escalation_notice(entry["case_id"],entry["at"],address,confirmed=True))
+                except ValueError as exc:
+                    st.error(str(exc))
+    note("已配置并确认的上级邮箱可自动通知，未配置邮件服务时为模拟记录；其他通知须人工核对收件人。已关闭或作废的单保留历史。")

@@ -11,7 +11,7 @@ import streamlit as st
 
 PRODUCT_NAME = "车险智能风控平台"
 PRODUCT_SUBTITLE = "IRDS · Insurance Risk Dynamic Surveillance"
-VERSION = "2026.11"
+VERSION = "2026.12"
 
 # 品牌色：深石板蓝 + 墨绿
 BRAND = "#12313f"

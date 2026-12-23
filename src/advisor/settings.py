@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def settings():
-    cfg = yaml.safe_load((ROOT / "config/ai_advisor.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "config/ai_advisor.yaml").read_text(encoding="utf-8"))
     env = {
         "ollama_base": "IRDS_OLLAMA_BASE",
         "chat_model": "IRDS_LLM_MODEL",
