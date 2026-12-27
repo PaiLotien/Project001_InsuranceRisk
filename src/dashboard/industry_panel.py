@@ -11,7 +11,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.dashboard.region_map import load_china_geojson
+from src.dashboard.region_map import SPECIAL_GEO_NAMES, _outline_traces, load_china_geojson
 from src.dashboard.theme import kpi_row, note, page_title, plot_template, section
 from src.dashboard.export import present_frame
 
@@ -57,7 +57,22 @@ def _province_map(frame, value, title, colorscale):
         colorbar=dict(title=title, thickness=12, len=0.7),
         hovertemplate="%{text}<br>" + title + "：%{z:,.1f}<extra></extra>",
     ))
-    fig.update_geos(visible=False, projection_type="mercator", lonaxis_range=[73, 136], lataxis_range=[16, 54],
+    # 无统计值的地区单独描边，不参与赔付率色阶。引线只用于全国视图定位。
+    observed = set(frame.loc[frame[value].notna(), "geo"])
+    missing = [name for name in SPECIAL_GEO_NAMES if name not in observed]
+    anchors = {"台湾省": (121, 23.7, 125, 25),
+               "香港特别行政区": (114.17, 22.32, 119, 19),
+               "澳门特别行政区": (113.55, 22.16, 113.5, 13)}
+    for trace in _outline_traces(geojson, missing):
+        trace.update(line_color="#64748b", line_width=1.6, fill="toself", fillcolor="#dce2e8")
+        fig.add_trace(trace)
+        x, y, tx, ty = anchors[trace.name]
+        fig.add_trace(go.Scattergeo(
+            lon=[x, tx], lat=[y, ty], mode="lines+text", text=["", trace.name[:2]],
+            textposition="middle right", textfont=dict(size=12, color="#64748b"),
+            line=dict(color="#64748b", width=1), showlegend=False, hoverinfo="skip",
+        ))
+    fig.update_geos(visible=False, projection_type="mercator", fitbounds="locations",
                     bgcolor="rgba(0,0,0,0)")
     fig.update_layout(template=plot_template(), height=470, margin=dict(t=10, b=0, l=0, r=0))
     return fig
@@ -99,9 +114,11 @@ def render_industry():
         left, right = st.columns([7, 5])
         with left:
             section(f"{year} 年各省财产险简单赔付率")
-            st.plotly_chart(_province_map(frame, "财产险简单赔付率_%", "赔付率(%)",
-                                          [[0, "#e8f1f2"], [0.5, "#5b8fa8"], [1, "#12313f"]]),
-                            use_container_width=True, config={"displayModeBar": False})
+            fig = _province_map(frame, "财产险简单赔付率_%", "赔付率(%)",
+                                [[0, "#e8f1f2"], [0.5, "#5b8fa8"], [1, "#12313f"]])
+            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+            if any(trace.name in SPECIAL_GEO_NAMES for trace in fig.data):
+                st.caption("灰色轮廓表示该年度暂无统计数据，不计入省级排名。")
         with right:
             section("省级排名")
             table = frame[["地区", "保费_财产险业务", "赔付_财产险业务", "财产险简单赔付率_%"]].rename(columns={
