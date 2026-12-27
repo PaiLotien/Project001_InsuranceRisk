@@ -1,10 +1,23 @@
 """批量通知预览与可中断的任务面板。"""
 
+import os
+from html import escape
+
 import pandas as pd
 import streamlit as st
 
 from src.notification.batch import BatchJob, batch_signature, prepare_batch, recipient_preview, send_batch_item
 from src.dashboard.export import present_frame
+
+
+def _sender_display():
+    """预览头部显示的发件人；未配置 SMTP 时明确标注模拟，不投递。"""
+    from src.notification.email_sender import is_smtp_available
+    if is_smtp_available():
+        name = os.environ.get("SMTP_FROM_NAME", "").strip()
+        addr = os.environ.get("SMTP_FROM", "") or os.environ.get("SMTP_USER", "")
+        return f"{name} <{addr}>" if name and addr else (addr or "已配置 SMTP 的发件账号")
+    return "IRDS 车险智能风控平台 <irds@local>（模拟发件人，不投递）"
 
 
 @st.fragment(run_every="1s")
@@ -31,7 +44,7 @@ def render_batch_status():
 
 
 def render_batch_panel(df, threshold):
-    st.subheader("统一预警通知")
+    st.subheader("批量预警通知")
     from src.notification.batch import unique_alerts
     from src.notification.email_sender import is_smtp_available
     from src.notification.recipient_mapper import _CONFIG_PATH
@@ -67,13 +80,27 @@ def render_batch_panel(df, threshold):
         branches = {item["record"]["机构"] for item in plan["items"]}
         st.caption(f"本次 {len(preview)} 封通知，覆盖 {len(branches)} 家机构、{len(recipients)} 个收件或抄送地址。合计行不单独发送，每机构车型保留一条；数据变化后须重新准备清单。")
         st.dataframe(present_frame(pd.DataFrame(preview)), hide_index=True, use_container_width=True)
-        with st.expander("邮件正文预览"):
+        with st.expander("邮件样式预览（仅核对显示效果，不发送邮件）"):
             from src.notification.batch import build_batch_message
-            i = st.selectbox("预览邮件", range(len(plan["items"])), format_func=lambda i: f"{plan['items'][i]['record']['机构']} | {plan['items'][i]['record']['车型']}")
-            subject, body = build_batch_message(plan["items"][i])
-            st.write(subject)
             import streamlit.components.v1 as components
-            components.html(body, height=400, scrolling=True)
+            i = st.selectbox("预览邮件", range(len(plan["items"])),
+                             format_func=lambda i: f"{plan['items'][i]['record']['机构']} | {plan['items'][i]['record']['车型']}",
+                             key="email_preview_pick")
+            item = plan["items"][i]
+            subject, body = build_batch_message(item)
+            st.markdown(
+                '<div style="border:1px solid #dfe5eb;border-bottom:none;border-radius:6px 6px 0 0;'
+                'background:#f8fafc;padding:10px 14px;font-size:.82rem;color:#334155;">'
+                '<div style="display:grid;grid-template-columns:56px 1fr;gap:3px 10px;">'
+                f'<span style="color:#7c8b99;">发件人</span><span>{escape(_sender_display())}</span>'
+                f'<span style="color:#7c8b99;">收件人</span><span>{escape("; ".join(item["to"]))}</span>'
+                f'<span style="color:#7c8b99;">抄送</span><span>{escape("; ".join(item["cc"]) or "无")}</span>'
+                f'<span style="color:#7c8b99;">主题</span><strong>{escape(subject)}</strong>'
+                '</div></div>',
+                unsafe_allow_html=True,
+            )
+            components.html(body, height=420, scrolling=True)
+            st.caption("以上为邮件样式可视化预览，不会发送任何邮件；正式投递须在下方面板核对收件人并手动点击发送。")
     confirmed = st.checkbox("已核对本次收件人与抄送清单", key="notification_confirm")
     batch_size = st.number_input("每批发送数量", 1, 50, 5, key="notification_batch_size")
     job = st.session_state.get("notification_job")

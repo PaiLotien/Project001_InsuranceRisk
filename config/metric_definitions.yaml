@@ -40,7 +40,7 @@ metrics:
     type: ratio
     unit: "%"
     change_method: subtract
-    description: "保单成本率，包含市场费用率等"
+    description: "保单成本率，包含市场费用率等；默认公开数据集中为假设费用率（待业务校准），成本构成比较不代表因果"
 
   - key: expected_cost_ratio
     name: 预期成本率

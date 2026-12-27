@@ -58,31 +58,40 @@ def generate_batch_summary(results: list[AttributionResult]) -> str:
         "",
     ]
 
-    # 按主要归因因子分组
-    loss_driven = []
-    cost_driven = []
+    # 按成本构成比较分组（仅构成占比，不是因果结论；口径与前台一致）
+    loss_heavier = []
+    cost_heavier = []
+    balanced = []
     premium_driven = []
     other = []
 
     for r in results:
-        if "赔付风险驱动" in r.summary:
-            loss_driven.append(r)
-        elif "费用成本驱动" in r.summary:
-            cost_driven.append(r)
+        if "赔付占比更高" in r.summary:
+            loss_heavier.append(r)
+        elif "费用占比更高" in r.summary:
+            cost_heavier.append(r)
+        elif "两项基本相当" in r.summary:
+            balanced.append(r)
         elif "保费充足度风险" in r.summary:
             premium_driven.append(r)
         else:
             other.append(r)
 
-    if loss_driven:
-        lines.append(f"### 🔴 赔付风险驱动型（{len(loss_driven)}条）")
-        for r in loss_driven:
+    if loss_heavier:
+        lines.append(f"### 🔴 赔付占比更高（成本构成比较，{len(loss_heavier)}条）")
+        for r in loss_heavier:
             lines.append(f"- {r.alert.vehicle_type}: {r.alert.metric_name} = {r.alert.current_value:.1f}%")
         lines.append("")
 
-    if cost_driven:
-        lines.append(f"### 🟡 费用成本驱动型（{len(cost_driven)}条）")
-        for r in cost_driven:
+    if cost_heavier:
+        lines.append(f"### 🟡 费用占比更高（成本构成比较，{len(cost_heavier)}条）")
+        for r in cost_heavier:
+            lines.append(f"- {r.alert.vehicle_type}: {r.alert.metric_name} = {r.alert.current_value:.1f}%")
+        lines.append("")
+
+    if balanced:
+        lines.append(f"### ⚪ 两项基本相当（成本构成比较，{len(balanced)}条）")
+        for r in balanced:
             lines.append(f"- {r.alert.vehicle_type}: {r.alert.metric_name} = {r.alert.current_value:.1f}%")
         lines.append("")
 

@@ -56,7 +56,7 @@ class AlertLifecycle:
                     float(deadline),
                     0,
                     json.dumps(
-                        [{"status": STATES[0], "at": now if now is not None else time.time(), "note": "创建"}],
+                        [{"status": STATES[0], "at": now if now is not None else time.time(), "note": "创建", "owner": owner.strip()}],
                         ensure_ascii=False,
                     ),
                     alert_ref, ";".join(addresses), int(bool(auto_escalation)),

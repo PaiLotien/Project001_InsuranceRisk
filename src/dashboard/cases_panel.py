@@ -15,6 +15,14 @@ def _fmt(ts):
     return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")
 
 
+def _track_rows(records):
+    """跟踪节点统一列：状态、时间、记录人、记录；历史缺字段显示“—”。"""
+    return pd.DataFrame([
+        {"状态": r.get("status", ""), "时间": _fmt(r["at"]), "记录人": r.get("owner") or "—", "记录": r.get("note", "")}
+        for r in records
+    ])
+
+
 def open_case_count():
     try:
         return sum(1 for c in AlertLifecycle().list_cases() if c["status"] not in TERMINAL)
@@ -23,7 +31,7 @@ def open_case_count():
 
 
 def render_cases(alert_df=None):
-    page_title("处置跟踪", "预警处置闭环 · 责任到人 · 超时升级")
+    page_title("重点事项跟踪", "预警处置闭环 · 责任到人 · 超时升级")
     lifecycle = AlertLifecycle()
     lifecycle.check_and_notify()
     cases = lifecycle.list_cases()
@@ -110,9 +118,9 @@ def render_cases(alert_df=None):
                     st.rerun()
                 except (ValueError,KeyError) as exc:
                     st.error(str(exc))
-        with st.expander("处置轨迹"):
-            st.dataframe(present_frame(pd.DataFrame([{**r, "at": _fmt(r["at"])} for r in current["records"]]).rename(
-                columns={"status": "状态", "at": "时间", "note": "记录", "owner": "责任人"})), hide_index=True, use_container_width=True)
+        with st.expander("处置轨迹（节点记录人 · 时间 · 状态）"):
+            st.dataframe(present_frame(_track_rows(current["records"])), hide_index=True, use_container_width=True)
+            st.caption("每个跟踪节点固定记录记录人、时间与当前状态；更早的历史记录缺少记录人字段时显示“—”，不回填。")
     else:
         st.caption("当前没有未关闭的处置单。")
     closed = [c for c in cases if c["status"] in TERMINAL]
@@ -120,7 +128,7 @@ def render_cases(alert_df=None):
         with st.expander("已结案历史"):
             labels = {c["id"]:f"{c['id'][:8]} · {c['status']} · {c.get('alert_ref','')}" for c in closed}
             chosen = st.selectbox("历史处置单",list(labels),format_func=labels.get)
-            st.dataframe(present_frame(pd.DataFrame(lifecycle.get(chosen)["records"])),hide_index=True)
+            st.dataframe(present_frame(_track_rows(lifecycle.get(chosen)["records"])), hide_index=True)
     @st.fragment(run_every="60s")
     def monitor():
         count = lifecycle.check_and_notify()

@@ -21,7 +21,7 @@ from src.dashboard.region_map import _risk_by_branch
 
 FIX = Path(__file__).parent/'fixtures'
 APP = Path(__file__).resolve().parents[1]/'src/dashboard/streamlit_app.py'
-PAGES = ['监测总览','预警中心','归因分析','数据质量','处置跟踪','预警通知','行业对标','AI 风控顾问','系统设置']
+PAGES = ['监测总览','预警中心','归因分析','数据质量','重点事项跟踪','批量预警通知','行业对标','AI 风控顾问','系统设置']
 
 @pytest.mark.parametrize('total',['合计','合 计','小计','总计','全车型合计','湖北-合计','北京合计'])
 def test_total_variants(total):

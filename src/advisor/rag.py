@@ -108,6 +108,25 @@ def embed(texts: list[str], model: str = EMBED_MODEL, batch: int = 16) -> np.nda
     return arr
 
 
+_QUERY_VECS: "dict[tuple[str, str], np.ndarray]" = {}
+_QUERY_VEC_MAX = 128
+
+
+def embed_cached(text: str, model: str) -> np.ndarray:
+    """查询向量缓存：同一问题在同一进程内只向量化一次（重复点击演示提问、重试等不再调用模型）。
+
+    返回的向量只读使用（检索打分），不就地修改。
+    """
+    key = (model, text)
+    vec = _QUERY_VECS.get(key)
+    if vec is None:
+        vec = embed([text], model=model)[0]
+        if len(_QUERY_VECS) >= _QUERY_VEC_MAX:  # 简单 FIFO 限容，避免长时间会话涨内存
+            _QUERY_VECS.pop(next(iter(_QUERY_VECS)))
+        _QUERY_VECS[key] = vec
+    return vec
+
+
 def chat_stream(
     messages: list[dict],
     *,
@@ -329,7 +348,7 @@ class KnowledgeIndex:
     ) -> list[dict]:
         if not self.chunks:
             return []
-        qv = embed([query], model=self.meta["embed_model"])[0]
+        qv = embed_cached(query, model=self.meta["embed_model"])
         cos = self.vecs @ qv
         lex = self.bm25.scores(query)
         r_dense = np.argsort(-cos)
@@ -369,7 +388,33 @@ class KnowledgeIndex:
 
 
 def file_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    """文件内容哈希；按 (mtime_ns, size) 记忆化，重复健康检查不再反复读取整文件。"""
+    key = str(path)
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _FILE_HASH_MEMO.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    if len(_FILE_HASH_MEMO) >= 512:  # 简易限容，防止长期运行涨内存
+        _FILE_HASH_MEMO.clear()
+    _FILE_HASH_MEMO[key] = (sig, digest)
+    return digest
+
+
+_FILE_HASH_MEMO: dict[str, tuple[tuple[int, int], str]] = {}
+
+
+def load_chunk_vectors(index_dir: Path) -> tuple[dict, list[dict], "np.ndarray | None"]:
+    """只读索引的原始数据（manifest/chunks/向量），不构建 BM25——增量重建复用旧向量时足够。
+
+    索引缺失或损坏时抛 OSError / ValueError / KeyError，由调用方兜底。
+    """
+    index_dir = Path(index_dir)
+    meta = json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
+    chunks = [json.loads(l) for l in (index_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()]
+    vecs = np.load(index_dir / "embeddings.npy")
+    return meta, chunks, vecs
 
 
 # ---------------------------------------------------------------- Skill

@@ -38,24 +38,65 @@ get_index.cache_clear = get_index.clear
 
 def sync_knowledge():
     """仅同步明确批准的业务资料，不递归复制 docs/config。"""
-    import yaml
     for name in ("项目文档", "配置规则"):
         dest = rc.KNOWLEDGE_DIR / name
         if dest.is_dir() and not dest.is_symlink():
             shutil.rmtree(dest)
-    rules = yaml.safe_load((rc.ROOT / "config/alert_rules.yaml").read_text(encoding="utf-8")).get("rules", [])
-    attr = yaml.safe_load((rc.ROOT / "config/attribution_rules.yaml").read_text(encoding="utf-8"))
-    lines = ["# 系统预警规则", "阈值以当前系统计算为准，未确认规则只作参考。"]
-    for rule in rules:
-        if rule.get("enabled", True):
-            lines.append(f"## {rule['id']}\n{rule.get('description', '')}")
-    lines.append("# 车型归因规则（候选核查方向，不是因果结论）")
-    for vehicle, items in attr.get("attribution_rules", {}).items():
-        for rule in items:
-            lines.append(f"## {vehicle} {rule.get('id', '')}\n{rule.get('conclusion', '')}；核查建议：{'；'.join(rule.get('suggestions', []))}")
     folder = rc.KNOWLEDGE_DIR / "平台规则"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "系统业务规则.md").write_text("\n\n".join(lines), encoding="utf-8")
+    md = _rules_markdown()
+    if md is None:
+        raise FileNotFoundError("规则配置 config/alert_rules.yaml 或 config/attribution_rules.yaml 缺失 / 损坏，无法生成系统业务规则")
+    (folder / "系统业务规则.md").write_text(md, encoding="utf-8")
+
+
+_RULES_MEMO: dict[tuple[str, str], str | None] = {}
+
+
+def _rules_markdown() -> str | None:
+    """把两份规则配置渲染成知识库用的“系统业务规则”文本；配置缺失 / 损坏返回 None。
+
+    按规则文件哈希记忆化：健康检查每次页面刷新都会调用，这里避免重复读取和解析 YAML。
+    内容只包含会进知识库的字段（规则说明、归因结论与建议），注释、note、source 等
+    工程字段的改动不改变渲染结果——健康检查据此区分“真实内容过期”与“假预警”。
+    """
+    try:
+        sig = (rc.file_hash(rc.ROOT / "config/alert_rules.yaml"), rc.file_hash(rc.ROOT / "config/attribution_rules.yaml"))
+    except OSError:
+        return None
+    if sig in _RULES_MEMO:
+        return _RULES_MEMO[sig]
+    import yaml
+
+    md = None
+    try:
+        rules = (yaml.safe_load((rc.ROOT / "config/alert_rules.yaml").read_text(encoding="utf-8")) or {}).get("rules", [])
+        attr = yaml.safe_load((rc.ROOT / "config/attribution_rules.yaml").read_text(encoding="utf-8")) or {}
+        lines = ["# 系统预警规则", "阈值以当前系统计算为准，未确认规则只作参考。"]
+        for rule in rules:
+            if rule.get("enabled", True):
+                lines.append(f"## {rule['id']}\n{rule.get('description', '')}")
+        lines.append("# 车型归因规则（候选核查方向，不是因果结论）")
+        for vehicle, items in (attr.get("attribution_rules") or {}).items():
+            for rule in items:
+                lines.append(f"## {vehicle} {rule.get('id', '')}\n{rule.get('conclusion', '')}；核查建议：{'；'.join(rule.get('suggestions', []))}")
+        md = "\n\n".join(lines)
+    except Exception:  # 配置损坏时返回 None，由健康检查回退到文件哈希比较
+        md = None
+    if len(_RULES_MEMO) > 32:
+        _RULES_MEMO.clear()
+    _RULES_MEMO[sig] = md
+    return md
+
+
+def _rule_signature() -> str | None:
+    """规则知识内容签名：只随“会进知识库的内容”变化，注释等无关改动不会触发过期预警。"""
+    md = _rules_markdown()
+    return None if md is None else hashlib.sha256(md.encode("utf-8")).hexdigest()[:16]
+
+
+def _config_rule_hashes() -> dict:
+    return {p.name: rc.file_hash(p) for p in (rc.ROOT / "config").glob("*.yaml") if p.name in {"alert_rules.yaml", "attribution_rules.yaml"}}
 
 
 def rebuild_index():
@@ -66,9 +107,9 @@ def rebuild_index():
     cache = {}
     if (out / "manifest.json").exists():
         try:
-            old = rc.KnowledgeIndex(out)
-            cache = {c["id"]: v for c, v in zip(old.chunks, old.vecs) if old.meta.get("policy") == rc.POLICY_VERSION or rc.approved_source(c["source"])}
-        except (OSError, ValueError, KeyError):
+            old_meta, old_chunks, old_vecs = rc.load_chunk_vectors(out)
+            cache = {c["id"]: v for c, v in zip(old_chunks, old_vecs) if old_meta.get("policy") == rc.POLICY_VERSION or rc.approved_source(c["source"])}
+        except (OSError, ValueError, KeyError, TypeError):
             cache = {}
     for c in chunks:
         c["embed_text"] = f"{c['source']}｜{c['section']}\n{c['text']}"
@@ -83,7 +124,8 @@ def rebuild_index():
     manifest = {
         "embed_model": rc.EMBED_MODEL,
         "policy": rc.POLICY_VERSION,
-        "rule_hashes": {p.name: rc.file_hash(p) for p in (rc.ROOT/"config").glob("*.yaml") if p.name in {"alert_rules.yaml","attribution_rules.yaml"}},
+        "rule_hashes": _config_rule_hashes(),
+        "rule_signature": _rule_signature(),
         "chunks": len(chunks),
         "dim": mat.shape[1],
         "reembedded": len(todo),
@@ -115,9 +157,19 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _system_prompt() -> str:
-    """system 消息保持固定（与问题、模式无关），让 Ollama 复用前缀 KV 缓存。"""
-    skill, _ = rc.load_skills()
-    return skill + "\n引用规则：只引用提供的 [K编号]、[系统] 或 [系统查表]。数值、比较方向和预警等级直接使用系统计算结果，不自行计算。费用率没有同口径基准不得判断高低。零赔案或缺少数据时不得推断已发生赔付风险。名词解释只回答定义、公式和业务意义。禁止暴露内部项目、文件路径、人员或财务资料。"
+    """system 消息保持固定（与问题、模式无关），让 Ollama 复用前缀 KV 缓存；
+    Skill 版本（已按文件 stat 记忆化）不变时不再重复读取 Skill 文件。"""
+    prompt = _SYSTEM_MEMO.get(skill_version(rc.SKILLS_DIR))
+    if prompt is None:
+        skill, _ = rc.load_skills()
+        prompt = skill + "\n引用规则：只引用提供的 [K编号]、[系统] 或 [系统查表]。数值、比较方向和预警等级直接使用系统计算结果，不自行计算。费用率没有同口径基准不得判断高低。零赔案或缺少数据时不得推断已发生赔付风险。名词解释只回答定义、公式和业务意义。禁止暴露内部项目、文件路径、人员或财务资料。"
+        if len(_SYSTEM_MEMO) > 16:
+            _SYSTEM_MEMO.clear()
+        _SYSTEM_MEMO[skill_version(rc.SKILLS_DIR)] = prompt
+    return prompt
+
+
+_SYSTEM_MEMO: dict[str, str] = {}
 
 
 def _messages(question, hits, context, history, json_mode, facts=None):
@@ -306,8 +358,8 @@ def _stream(question, context=None, *, history=None, k=None, json_mode=False, us
                     return
             try:
                 meta["hits"] = get_index().search(question, k=k or rc.CFG["top_k"], min_cos=rc.CFG["min_cos"])
-            except FileNotFoundError:
-                meta["index_warning"] = "知识库尚未构建，仅依据系统结果"
+            except FileNotFoundError as exc:
+                meta["index_warning"] = f"知识库检索暂不可用（{exc or '尚未构建'}），本次仅依据系统结果"
             meta["timing"]["retrieval_s"] = round(time.perf_counter() - start, 3)
             messages = _messages(question, meta["hits"], ctx, None if concept_question(question) else history, json_mode, meta["lookup"])
             call = dict(
@@ -413,7 +465,7 @@ def clear_cache() -> int:
 
 
 def advisor_health():
-    result = {"online": False, "chat_model": False, "embed_model": False, "stale": True, "manifest": {}}
+    result = {"online": False, "chat_model": False, "embed_model": False, "stale": True, "stale_reasons": [], "manifest": {}}
     try:
         from urllib.parse import urlparse
 
@@ -426,21 +478,48 @@ def advisor_health():
         result["error"] = str(exc)
     try:
         manifest = json.loads((rc.INDEX_DIR / "manifest.json").read_text(encoding="utf-8"))
-        result["manifest"] = manifest
-        current = {
-            p.relative_to(rc.KNOWLEDGE_DIR).as_posix(): rc.file_hash(p)
-            for p in rc.KNOWLEDGE_DIR.rglob("*")
-            if p.is_file() and rc.approved_source(p.relative_to(rc.KNOWLEDGE_DIR).as_posix())
-        }
-        stale = (current != manifest["files"] or manifest["embed_model"] != rc.EMBED_MODEL
-                 or manifest.get("policy") != rc.POLICY_VERSION
-                 or manifest.get("rule_hashes", {}) != {p.name:rc.file_hash(p) for p in (rc.ROOT/"config").glob("*.yaml") if p.name in {"alert_rules.yaml","attribution_rules.yaml"}})
-        if manifest.get("policy") != rc.POLICY_VERSION:
-            result["manifest"] = {}
-        result["stale"] = stale
-    except (OSError, KeyError, ValueError):
-        pass
+        result.update(_index_staleness(manifest))
+    except OSError:
+        result["stale"] = True
+        result["stale_reasons"] = ["知识库索引尚未构建（缺少 manifest.json）"]
+    except (KeyError, ValueError):
+        result["stale"] = True
+        result["stale_reasons"] = ["知识库索引不可读（manifest.json 损坏），请重建索引"]
     return result
+
+
+def _index_staleness(manifest: dict) -> dict:
+    """判断索引是否真实失效，返回 {manifest, stale, stale_reasons}。
+
+    真实失效（保留告警）：索引文件缺失、白名单策略过旧、向量模型变化、知识文件内容与索引不一致、
+    会进知识库的规则内容（规则说明 / 归因结论）变化。
+    不再误报：规则 YAML 的注释、note、source 等不影响知识库内容的改动，以及知识库目录里的
+    非白名单文件、docs/config 无关变动。旧索引没有 rule_signature 时回退到原哈希比较，保证升级后
+    首次重建前不漏报真实变化。
+    """
+    reasons: list[str] = []
+    policy_ok = manifest.get("policy") == rc.POLICY_VERSION
+    if not policy_ok:
+        reasons.append("索引策略版本过旧（可能含未审核内容）")
+    if not ((rc.INDEX_DIR / "chunks.jsonl").exists() and (rc.INDEX_DIR / "embeddings.npy").exists()):
+        reasons.append("索引数据文件不完整（chunks.jsonl / embeddings.npy 缺失）")
+    if manifest.get("embed_model") != rc.EMBED_MODEL:
+        reasons.append(f"向量模型已变化（索引 {manifest.get('embed_model')} → 当前 {rc.EMBED_MODEL}）")
+    current = {
+        p.relative_to(rc.KNOWLEDGE_DIR).as_posix(): rc.file_hash(p)
+        for p in rc.KNOWLEDGE_DIR.rglob("*")
+        if p.is_file() and rc.approved_source(p.relative_to(rc.KNOWLEDGE_DIR).as_posix())
+    }
+    if current != manifest.get("files", {}):
+        changed = sorted(k for k in set(current) | set(manifest.get("files", {})) if current.get(k) != manifest.get("files", {}).get(k))
+        reasons.append("知识文件已修改（" + "、".join(changed[:3]) + ("…" if len(changed) > 3 else "") + "）")
+    sig = _rule_signature()
+    if sig is not None and manifest.get("rule_signature") is not None:
+        if sig != manifest["rule_signature"]:
+            reasons.append("预警 / 归因规则的业务内容已变化（规则说明、归因结论或建议）")
+    elif manifest.get("rule_hashes", {}) != _config_rule_hashes():
+        reasons.append("规则配置已变化（旧索引未记录内容签名，回退文件哈希比较）")
+    return {"manifest": manifest if policy_ok else {}, "stale": bool(reasons), "stale_reasons": reasons}
 
 
 def source_title(source):
@@ -456,11 +535,24 @@ def source_title(source):
     return "系统业务知识库"
 
 
+_PATH_RE = re.compile(r"[\w.\-/]*\.(?:yaml|yml|md|markdown|xlsx|xls|docx|pdf|py|csv|db|json|txt|gguf)\b")
+_ENGINEERING_LINE = re.compile(r"^(?:operator|value_ref|value_expr|enabled|threshold_field)\s*[：:]|^出处\s*[：:]")
+
+
+def _mask_path(match):
+    token = match.group(0)
+    return "内部文件" if ("/" in token or "\\" in token) else token.rsplit(".", 1)[0]
+
+
 def readable_excerpt(text):
-    """仅展示业务文本；去掉工程路径、配置代码及调研问题的来源行。"""
+    """仅展示业务文本：带目录的工程路径就地替换为“内部文件”，裸业务文件名只去扩展名，不整行删除。
+
+    旧实现把含路径的行整行丢弃，导致以“规则文件：config/xxx.yaml；判级代码：src/xxx.py”
+    开头的片段显示为空白；现在保留句子里的业务内容。纯工程键值行与“出处：”行仍整行去掉。
+    """
     lines = []
     for line in str(text).splitlines():
-        if re.search(r"\.(?:yaml|yml|md|xlsx|py)\b|(?:^|\s)(?:operator|value_ref|source|enabled):|^出处[：:]", line):
+        if _ENGINEERING_LINE.match(line.strip()):
             continue
-        lines.append(line)
-    return "\n".join(lines).strip() or "参考系统业务规则；具体指标证据见系统依据。"
+        lines.append(_PATH_RE.sub(_mask_path, line))
+    return "\n".join(lines).strip() or "该片段为系统内部配置说明；业务口径请看当前系统计算结果。"

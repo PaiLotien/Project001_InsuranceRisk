@@ -49,7 +49,7 @@ def test_batch_requires_preview_and_confirmation_and_charts_have_headroom():
         if spec["data"] and spec["data"][0].get("type") == "bar":
             assert spec["data"][0]["cliponaxis"] is False
             assert spec["layout"]["margin"]["t"] >= 40
-    app.sidebar.radio[0].set_value("预警通知").run()
+    app.sidebar.radio[0].set_value("批量预警通知").run()
     send = next(b for b in app.button if b.label == "发送所选预警通知")
     assert send.disabled
     next(b for b in app.button if b.label == "查看收件人清单").click().run()

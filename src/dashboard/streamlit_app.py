@@ -120,8 +120,8 @@ def get_dataset_stats(df: pd.DataFrame) -> dict:
     }
 
 
-# 侧边栏
-NAV_PAGES = ["监测总览", "数据质量", "预警中心", "归因分析", "预警通知", "处置跟踪", "行业对标", "AI 风控顾问", "系统设置"]
+# 侧边栏（导航更名：预警通知→批量预警通知、处置跟踪→重点事项跟踪；旧路由见 nav_compat 兼容映射）
+from src.dashboard.nav_compat import LEGACY_PAGE_ALIASES, NAV_PAGES, resolve_page
 
 with st.sidebar:
     st.markdown(
@@ -130,6 +130,14 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     st.markdown('<div class="irds-side-label">功能导航</div>', unsafe_allow_html=True)
+    # 旧路由兼容：查询参数 ?page=旧名 首次进入时定位到新页；会话中残留的旧名同样重映射，不阻断后续手动切换。
+    if "nav_seeded" not in st.session_state:
+        st.session_state["nav_seeded"] = True
+        requested = st.query_params.get("page")
+        if requested and resolve_page(requested) in NAV_PAGES:
+            st.session_state["nav_page"] = resolve_page(requested)
+    if st.session_state.get("nav_page") in LEGACY_PAGE_ALIASES:
+        st.session_state["nav_page"] = resolve_page(st.session_state["nav_page"])
     page = st.radio("导航", NAV_PAGES, index=0, key="nav_page", label_visibility="collapsed")
 
     st.divider()
@@ -275,10 +283,14 @@ def get_usable_data() -> tuple[pd.DataFrame, str]:
                 status = str(df["数据校验状态"].iloc[0])
                 message = str(df["数据校验信息"].iloc[0])
                 if status == "通过":
-                    st.sidebar.success("上传数据契约：通过")
+                    st.sidebar.caption("上传数据契约：通过")
                 else:
-                    st.sidebar.warning(f"上传数据契约：{status}")
-                st.sidebar.caption(message)
+                    # 异常只给一句摘要，详情折叠展开；读表失败、阈值非法等既有阻断路径不受影响。
+                    summary = next((part for part in message.split("；") if part.strip()), "存在待核查问题")
+                    st.sidebar.warning(f"上传数据契约：{status}｜{summary.strip()}")
+                    with st.sidebar.expander("展开异常详情", expanded=False):
+                        st.write(message)
+                        st.caption("契约未通过不静默放行：仍按当前规则重算判级，数据质量问题请在数据质量页核查后再用于通知。")
             return evaluate_current(df), f"上传文件：{uploaded.name}"
     return pd.DataFrame(), ""
 
@@ -423,11 +435,42 @@ def render_metrics_table(df, source_label):
 
 
 # 页面：预警中心
+# 异常合并视图辅助：预警中心默认视图把“已出现异常”和“未触警潜在风险”分区呈现。
+def _risk_reference(frame):
+    """统计偏离的基准集：剔除全辖与合计行，按机构×车型去重。"""
+    reference = frame[frame["机构"].ne("全辖")] if "机构" in frame and frame["机构"].ne("全辖").any() else frame
+    dedup = reference.drop_duplicates(["机构", "车型"])
+    return detail_frame(dedup)
+
+
+def render_trend_sketch(frame):
+    """趋势示意图：固定形态 × 当前全辖基准生成，仅示意可能的走势方向。
+
+    当前数据源没有真实多期序列，此图明确标注为非实际数据，不参与判级与通知。
+    """
+    base = portfolio_rate(frame, "预期成本率") or portfolio_rate(frame, "预期赔付率") or 0.0
+    drift = [0.985, 0.99, 1.0, 1.012, 1.006, 1.02, 1.035]
+    values = [round(base * factor, 2) for factor in drift]
+    fig = go.Figure(go.Scatter(y=values, mode="lines+markers",
+                               line=dict(dash="dot", color=TEXT_MUTED, width=2),
+                               marker=dict(size=6, color=TEXT_MUTED)))
+    fig.update_layout(
+        template=PLOT_TEMPLATE, height=240, margin=dict(t=54, b=6, l=10, r=10),
+        xaxis=dict(showticklabels=False, title="", zeroline=False),
+        yaxis=dict(title="预期成本率（示意）"),
+        annotations=[dict(text="趋势示意图 · 固定形状生成，非实际数据，不代表真实历史期间",
+                          x=0.5, y=1.16, xref="paper", yref="paper", showarrow=False,
+                          font=dict(size=11, color="#9a7b12"))],
+    )
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.caption("当前数据源不足以构成真实时序，此图仅示意趋势形态；已有历史快照的真实走势请看“统计异常与历史趋势”。")
+
+
 def render_alert_center():
     render_batch_status()
     yellow = st.session_state.get("yellow_alert_threshold", configured_thresholds()["yellow"])
     df, source_label = get_usable_data()
-    page_title("预警中心", "规则预警 · 指标明细 · 统计异常 · 批量通知")
+    page_title("预警中心", "异常总览 · 指标明细 · 统计异常与历史趋势")
     if df.empty:
         no_data_hint()
         return
@@ -439,11 +482,12 @@ def render_alert_center():
         ("正常", stats["total_records"] - stats["total_alerts"], "件", "", ""),
     ])
     alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
-    tabs = st.tabs(["预警清单", "指标明细", "统计异常与历史趋势"])
+    tabs = st.tabs(["异常总览", "指标明细", "统计异常与历史趋势"])
 
     with tabs[0]:
+        section("已出现异常（规则预警已触发，默认合并展示）")
         if alert_df.empty:
-            st.success("当前所有指标均在正常范围内。")
+            st.success("当前没有规则触发的预警；请结合下方潜在风险关注未触警偏离。")
         else:
             c1, c2, c3 = st.columns(3)
             level = c1.selectbox("预警等级", ["全部", "red", "orange", "yellow"], format_func=lambda x: ALERT_LABELS.get(x, x), key="alert_level_filter")
@@ -479,24 +523,58 @@ def render_alert_center():
                 _bar_layout(fig, 360, xaxis_title="", yaxis_title="预警数量", yaxis_range=[0, max(1, float(by_vehicle["数量"].max())) * 1.25])
                 st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
+        section("潜在风险需关注（预警等级为正常、未触发规则但偏离基准）")
+        st.caption("仅纳入预警等级为“正常”的记录，已触警条目不再重复列示；偏离值为有符号数（单位：个百分点），基准为同车型或全体均值。偏高提示成本上行趋势，偏低可能是数据问题；不改变业务等级，也不进入批量通知。")
+        z_flag = st.slider("潜在风险关注阈值（基准标准差倍数，参考值待业务确认）", 1.0, 4.0, 2.0, 0.25, key="potential_z_flag")
+        risk_table, risks_available = pd.DataFrame(), True
+        try:
+            from src.monitoring.anomaly import deviation_signals
+            signals = deviation_signals(_risk_reference(df))
+            risk_table = signals[signals["预警等级"].eq("normal") & signals["偏离强度（σ）"].abs().ge(z_flag)].copy()
+        except Exception as exc:
+            risks_available = False
+            st.info(f"本次无法生成潜在风险清单：{exc}")
+        if not risk_table.empty:
+            risk_table = risk_table.sort_values("偏离强度（σ）", key=lambda s: s.abs(), ascending=False)
+            st.caption(f"共 {len(risk_table)} 条潜在风险，与上方“已出现异常”互斥，建议结合数据质量页核查。")
+            show_dataframe(risk_table[["机构", "车型", "预期成本率", "偏离方向", "偏离值（个百分点）", "偏离单位", "比较基准", "偏离强度（σ）"]],
+                           hide_index=True, use_container_width=True)
+        elif risks_available:
+            st.success("当前没有偏离基准超过阈值的正常记录。")
+
+        section("趋势示意（非实际数据）")
+        render_trend_sketch(df)
+
+        normal_view = df[df["预警等级"].eq("normal")].copy()
+        with st.expander(f"正常记录全量（{len(normal_view)} 条，默认折叠）", expanded=False):
+            st.caption("全量正常记录仅供核对，不视为异常；其中偏离超阈值者已在上方“潜在风险”单列。")
+            level_table(normal_view.sort_values(["机构", "车型"]),
+                        ["机构", "车型", "签单保费_万元", "预期赔付率", "成本率1", "预期成本率", "预警等级"],
+                        hide_index=True, use_container_width=True, height=360)
+
     with tabs[1]:
         render_metrics_table(df, source_label)
 
     with tabs[2]:
         note("统计异常仅补充规则预警和质量校验，基于预期成本率的同车型偏离；不是因果贡献，不改变业务等级。偏低异常也可能是数据问题。")
         from src.monitoring.anomaly import score_anomalies
-        reference = df[df["机构"].ne("全辖")].drop_duplicates(["机构","车型"])
-        if reference.empty:
-            reference = df.drop_duplicates(["机构","车型"])
+        reference = _risk_reference(df)
         try:
             scored = score_anomalies(reference, ["预期成本率"], group_standardize=True)
-            show_dataframe(scored[["机构","车型","anomaly_score","direction","baseline_scope"]].rename(columns={"anomaly_score":"异常强度","direction":"偏离方向","baseline_scope":"比较基准"}).sort_values("异常强度", ascending=False), hide_index=True)
+            table = scored[["机构","车型","anomaly_score","direction","baseline_scope"]].rename(columns={"anomaly_score":"异常强度","direction":"偏离方向","baseline_scope":"基准类型"})
+            try:
+                from src.monitoring.anomaly import deviation_signals
+                detail = deviation_signals(reference)[["机构","车型","偏离值（个百分点）","比较基准"]]
+                table = table.merge(detail, on=["机构","车型"], how="left")
+            except Exception:
+                pass
+            show_dataframe(table.sort_values("异常强度", ascending=False), hide_index=True)
         except ValueError as exc:
             st.info(f"本次无法执行统计异常分析：{exc}")
         section("经营趋势与历史快照")
         render_history_panel(df, source_label)
     rule_legend()
-    st.caption("发送通知请前往左侧“预警通知”。")
+    st.caption("发送通知请前往左侧“批量预警通知”。")
     st.session_state["alert_df"] = alert_df
     st.session_state["full_df"] = df
 
@@ -593,21 +671,37 @@ def _issue_cells(df, issues):
 
 # 页面：归因分析
 def render_attribution():
-    page_title("归因分析", "定量分解 · 规则归因 · 同业对比")
+    page_title("归因分析", "定量证据链 · 单条规则归因")
 
     df, source_label = get_usable_data()
     if df.empty:
         st.warning("请选择数据源以进行归因分析。")
         return
 
-    render_quantitative(df)
-    rule_legend()
-    section("单条预警规则归因")
+    # 仿预警中心：顶层两个可切换栏目，定量与单条规则归因互不混排。
+    tab_quant, tab_rule = st.tabs(["定量归因 · 对标其他地区", "单条预警规则归因"])
+    with tab_quant:
+        render_quantitative(df)
+    with tab_rule:
+        render_rule_attribution(df, source_label)
 
+
+def render_rule_attribution(df, source_label):
     alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
     if alert_df.empty:
         st.success("无预警触发，无需归因分析。")
         return
+
+    # 预警汇总：保留、移至顶部、弱化为一行说明；仅成本构成比较，不作因果判断。
+    from src.attribution.simple_attribution import composition_counts
+    summary = composition_counts(alert_df)
+    st.caption(
+        f"预警汇总：共 {summary['total']} 条。成本构成比较（非因果）："
+        f"赔付占比更高 {summary['赔付占比更高']} 条、费用占比更高 {summary['费用占比更高']} 条、"
+        f"两项基本相当 {summary['两项基本相当']} 条、缺失或双零无法比较 {summary['无法比较']} 条。"
+        f"默认公开数据集的成本率1为假设费用率（待业务校准），不是实际费用统计。数据来源：{source_label}。"
+    )
+    rule_legend()
 
     col1, col2 = st.columns(2)
     with col1:
@@ -635,7 +729,7 @@ def render_attribution():
         alert_options.append(
             f"{row['机构']} | {row['车型']} | "
             f"预期成本率={row['预期成本率']:.1f}% | "
-            f"赔付率={row['预期赔付率']:.1f}% | 费用率={row['成本率1']:.1f}%"
+            f"赔付率={row['预期赔付率']:.1f}% | 成本率1={row['成本率1']:.1f}%"
         )
 
     selected_idx = st.selectbox(
@@ -666,194 +760,9 @@ def render_attribution():
     result = analyze(analysis_row, df, yellow_threshold=yellow_threshold,
                      frequency_threshold=frequency_limit, premium_threshold=premium_limit)
 
-    # 先展示输入证据，再展示解释，避免将规则推测误认为原始事实。
-    from src.attribution.evidence import condition_evidence
-    section("原始输入数据")
-    st.caption(f"来源：{source_label}；以下为当前加载表的完整记录，非保单原件。预警等级由当前规则引擎重新计算。")
-    input_view = selected.to_frame().T
-    if "原表预期成本率" in selected.index:
-        old, new = pd.to_numeric(selected.get("原表预期成本率"), errors="coerce"), pd.to_numeric(selected.get("预期成本率"), errors="coerce")
-        if pd.notna(old) and pd.notna(new) and abs(old-new) > .01:
-            st.warning("表内成本率与公式不一致，系统使用重算值。")
-        else:
-            input_view = input_view.drop(columns=["原表预期成本率"])
-    show_dataframe(input_view, use_container_width=True, hide_index=True)
-    st.download_button("下载当前记录 CSV", selected.to_frame().T.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="attribution_input.csv", mime="text/csv")
-    section("触发条件与归因依据")
-    evidence_rows = []
-    category = _match_vehicle_type(str(selected.get("车型", "")))
-    for rule in get_rules().get("attribution_rules", {}).get(category, []):
-        for condition in rule.get("conditions", []):
-            evidence = condition_evidence(condition, selected)
-            evidence.pop("matched")
-            evidence_rows.append({"规则": rule["id"], **evidence})
-    if evidence_rows:
-        show_dataframe(pd.DataFrame(evidence_rows), use_container_width=True, hide_index=True)
-    else:
-        st.info("该车型尚无专属归因条件。")
-    st.caption("规则内全部条件满足才生成专属结论；缺少维度或比较基准时标为无法判断。成本占比说明构成，不代表异常变化的因果贡献。")
-
-    vehicle_class = _match_vehicle_type(str(selected.get("车型", "")))
-    loss_ratio = selected["预期赔付率"]
-    cost_ratio = selected["成本率1"]
-    total_cost = selected["预期成本率"]
-    deviation = total_cost - yellow_threshold
-    level_color = ALERT_COLORS[selected["预警等级"]]
-    claim_freq = selected.get("累计出险频度", None)
-    avg_premium = selected.get("单均保费_元", None)
-
-    # ---- 左侧：归因分析主体 ----
-    col_left, col_right = st.columns([3, 2])
-
-    with col_left:
-        # 车型识别 + 归因结论
-        vc_label = f"车型大类: {vehicle_class}" if vehicle_class else "车型未匹配专属规则"
-        st.markdown(f"""
-        <div class="ds-attribution-card" style="border-left:3px solid {level_color};background:#ffffff;">
-            <h3>归因结论</h3>
-            <p style="font-size:0.85rem;color:{TEXT_MUTED};margin:0 0 8px 0;">{vc_label}</p>
-            <p style="font-size:0.95rem;line-height:1.8;color:#334155;margin:0;">
-                <strong style="color:{ACCENT};">【{result.cost_driver}】</strong>
-                {selected['机构']} · {selected['车型']}
-                预期成本率: <strong style="color:{level_color};font-size:1.1rem;">{total_cost:.1f}%</strong>
-            </p>
-            <p style="font-size:0.85rem;color:{TEXT_MUTED};margin:6px 0 0;">
-                偏离黄色预警阈值({yellow_threshold:g}%): {deviation:+.1f}pp
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # 风险维度映射
-        if result.matched_dimensions:
-            st.markdown('<div class="ds-section-title">风险维度映射</div>', unsafe_allow_html=True)
-            dim_html = '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">'
-            for d in result.matched_dimensions[:8]:
-                dim_html += (
-                    f'<div style="background:#f2f8f8;border:1px solid #cfe3e1;'
-                    f'border-radius:6px;padding:6px 12px;font-size:0.78rem;color:#334155;">'
-                    f'<strong style="color:{ACCENT};">{d["name"]}</strong>'
-                    f'<br><span style="font-size:0.7rem;color:{TEXT_MUTED};">{d["detail"]}</span></div>'
-                )
-            dim_html += '</div>'
-            st.markdown(dim_html, unsafe_allow_html=True)
-
-        # 归因因子明细
-        st.markdown('<div class="ds-section-title">归因因子明细</div>', unsafe_allow_html=True)
-        items_data = []
-        for item in result.items:
-            items_data.append({
-                "维度": item.dimension,
-                "因子": item.factor_name,
-                "成本构成占比(%)": item.contribution_pct if item.dimension == "成本构成" else None,
-                "说明": item.description,
-                "主因": "🔴" if item.is_primary else "",
-            })
-        show_dataframe(pd.DataFrame(items_data), use_container_width=True, hide_index=True)
-
-        # 贡献度柱状图
-        st.markdown('<div class="ds-section-title">成本构成占比</div>', unsafe_allow_html=True)
-        plot_data = [{"因子": i.factor_name, "构成占比(%)": i.contribution_pct, "维度": i.dimension}
-                     for i in result.items if i.dimension == "成本构成"]
-        if plot_data:
-            fig_attr = px.bar(
-                pd.DataFrame(plot_data), x="因子", y="构成占比(%)",
-                color="维度", text="构成占比(%)",
-                color_discrete_sequence=["#5eead4", "#a78bfa"],
-            )
-            fig_attr.update_traces(textposition="outside", textfont_color=PLOT_FONT)
-            fig_attr.update_layout(template=PLOT_TEMPLATE, height=350,
-                                   showlegend=True,
-                                   legend=dict(orientation="h", yanchor="bottom", y=1.02, font=dict(color=PLOT_FONT)))
-            st.plotly_chart(fig_attr, use_container_width=True, config={"displayModeBar": False})
-
-        # 车型专属规则链结果
-        if result.triggered_rules:
-            st.markdown('<div class="ds-section-title">触发规则链</div>', unsafe_allow_html=True)
-            for rule in result.triggered_rules:
-                st.markdown(f"""
-                <div style="background:#fffaf0;color:#1f2a37;border:1px solid #f0dfb0;
-                            border-radius:8px;padding:14px;margin-bottom:10px;">
-                    <strong style="color:#9a7b12;">[{rule['rule_id']}]</strong>
-                    <span style="color:#334155;font-size:0.85rem;">{rule['conclusion']}</span>
-                </div>
-                """, unsafe_allow_html=True)
-
-        # 三要素联动分析
-        if result.tri_factor_analysis:
-            tf = result.tri_factor_analysis
-            sev_color = {"高": "#f87171", "中": "#fbbf24", "极高": "#f87171"}.get(tf.get("severity", ""), "#fbbf24")
-            st.markdown(f"""
-            <div style="background:#fff6f5;color:#1f2a37;border:1px solid #f1c9c4;
-                        border-radius:8px;padding:14px;margin-bottom:10px;">
-                <strong style="color:{sev_color};">三要素联动分析 · 严重度:{tf.get('severity','-')}</strong>
-                <p style="color:#334155;font-size:0.85rem;margin:6px 0 0;">{tf.get('summary','')}</p>
-                <p style="color:{TEXT_MUTED};font-size:0.8rem;margin:4px 0 0;">{tf.get('detail','')}</p>
-            </div>
-            """, unsafe_allow_html=True)
-
-    # ---- 右侧 ----
-    with col_right:
-        section("预警详情")
-        st.markdown(f"""
-        <div class="ds-info-card">
-            <table>
-                <tr><td>机构</td><td><strong>{selected['机构']}</strong></td></tr>
-                <tr><td>车型</td><td><strong>{selected['车型']}</strong></td></tr>
-                <tr><td>车型大类</td><td><strong>{vehicle_class or '未匹配'}</strong></td></tr>
-                <tr><td>预警等级</td><td><strong style="color:{level_color};">{ALERT_LABELS[selected['预警等级']]}</strong></td></tr>
-                <tr><td>预期成本率</td><td><strong style="color:{level_color};">{total_cost:.1f}%</strong></td></tr>
-                <tr><td>预期赔付率</td><td>{loss_ratio:.1f}%</td></tr>
-                <tr><td>成本率1</td><td>{cost_ratio:.1f}%</td></tr>
-                <tr><td>出险频度</td><td>{f'{claim_freq:g}%' if pd.notna(claim_freq) else '—'}</td></tr>
-                <tr><td>单均保费</td><td>{f'{avg_premium:g}（源数据金额）' if pd.notna(avg_premium) else '—'}</td></tr>
-            </table>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # 整改建议
-        if result.suggestions:
-            st.markdown('<div class="ds-section-title" style="margin-top:16px;">整改建议</div>', unsafe_allow_html=True)
-            for i, sug in enumerate(result.suggestions, 1):
-                st.markdown(
-                    f'<p style="font-size:0.83rem;color:#334155;margin:4px 0;line-height:1.5;">'
-                    f'<span style="color:{ACCENT};font-weight:600;">{i}.</span> {sug}</p>',
-                    unsafe_allow_html=True,
-                )
-
-        # 同车型正常分支对比
-        st.divider()
-        st.markdown('<div class="ds-section-title">同车型正常分支对比</div>', unsafe_allow_html=True)
-        from src.advisor.context import monitoring_context
-        comparisons = monitoring_context(df, selected)
-        count = comparisons.get("同车型正常对比分支数", 0)
-        peer_rows = [{"指标":k.removeprefix("同车型正常分支").split("（")[0], "同口径基准与差异":v}
-                     for k,v in comparisons.items() if k.startswith("同车型正常分支")]
-        if peer_rows:
-            st.caption(f"正常同车型分支 {count} 家，剔除全辖与本机构；每项指标仅使用有效保费权重。")
-            show_dataframe(pd.DataFrame(peer_rows), hide_index=True)
-        else:
-            st.caption("该车型无可比较的正常分支或缺少有效保费权重。")
-
-    # ---- 批量归因摘要 ----
-    st.divider()
-    st.markdown('<div class="ds-section-title">全量预警归因摘要</div>', unsafe_allow_html=True)
-
-    batch_alerts = alert_df.copy()
-    loss_driven = sum(1 for _, r in batch_alerts.iterrows() if r["预期赔付率"] > r["成本率1"])
-    cost_driven = len(batch_alerts) - loss_driven
-
-    col_d1, col_d2, col_d3 = st.columns(3)
-    with col_d1:
-        st.metric("预警总数", len(batch_alerts))
-    with col_d2:
-        pct = round(loss_driven / len(batch_alerts) * 100) if len(batch_alerts) > 0 else 0
-        st.metric("赔付驱动型", loss_driven, f"{pct}%")
-    with col_d3:
-        pct = round(cost_driven / len(batch_alerts) * 100) if len(batch_alerts) > 0 else 0
-        st.metric("费用驱动型", cost_driven, f"{pct}%")
-
-    st.caption(f"数据来源: {source_label}")
+    from src.dashboard.case_detail import render_case_detail
+    render_case_detail(selected, df, result, source_label, yellow_threshold,
+                       frequency_limit, premium_limit)
 
 
 # 数据上传与报表识别
@@ -986,7 +895,7 @@ def render_upload_and_sheets():
 
 # 页面：预警通知
 def render_notification_center():
-    page_title("预警通知", "单条与批量统一通知 · 核对收件人后发送")
+    page_title("批量预警通知", "单条与批量统一通知 · 邮件样式预览 · 核对收件人后发送")
     render_batch_status()
     df, source_label = get_usable_data()
     if df.empty:
@@ -1011,7 +920,7 @@ def render_notification_center():
             cfg["dry_run"] = True
             items = [{"branch":r["机构"],"batch":"本机演练","object":r["车型"],"level":r["预警等级"]} for _,r in alerts.iterrows()]
             show_dataframe(pd.DataFrame(dispatch(items,config=cfg)), hide_index=True)
-    st.caption(f"数据来源：{source_label}；处置单管理见处置跟踪。")
+    st.caption(f"数据来源：{source_label}；处置单管理见重点事项跟踪。")
 
 
 # AI 风控顾问
@@ -1088,13 +997,24 @@ def render_ai_advisor():
             st.info(f"溯源校验：{status}")
         if meta.get("index_warning"):
             st.caption(meta["index_warning"])
-        with st.expander("引用的知识片段"):
-            for hit in meta.get("hits", []):
-                st.markdown(f"**{source_title(hit['source'])}（{hit.get('cite','')}）**")
-                st.markdown(readable_excerpt(hit["text"]))
-        if meta.get("lookup"):
+        cited = []
+        for hit in meta.get("hits", []):
+            raw = str(hit.get("text") or "").strip()
+            excerpt = str(readable_excerpt(raw)).strip() if raw else ""
+            if excerpt:
+                cited.append((hit, excerpt))
+        if cited:
+            with st.expander("引用的知识片段"):
+                for hit, excerpt in cited:
+                    cite = hit.get("cite", "")
+                    title = source_title(hit.get("source", ""))
+                    st.markdown(f"**{title}（{cite}）**" if cite else f"**{title}**")
+                    st.markdown(excerpt)
+        facts = [f for f in (meta.get("lookup") or [])
+                 if str(f.get("label") or "").strip() and str(f.get("value") or "").strip()]
+        if facts:
             with st.expander("系统查表结果"):
-                for fact in meta["lookup"]:
+                for fact in facts:
                     st.write(f"{fact['label']}：{fact['value']}（系统查表）")
         if meta.get("untraced_numbers") or meta.get("lookup_mismatch"):
             st.warning("有数字未通过校验，请以系统结果为准")
@@ -1132,15 +1052,17 @@ def render_ai_advisor():
         show_meta(result)
         st.download_button("导出解读", "\n".join(lines), "预警解读.md", "text/markdown")
 
-    key = f"advisor_history_{fingerprint}"
-    history = st.session_state.setdefault(key, [])
+    # 对话历史回溯与清空：仅用 st.session_state，按“数据指纹 + 具体预警”双键隔离，
+    # 切换预警或数据/阈值变化即互不串台；绝不使用进程级全局 history 存储。
+    thread_key = f"advisor_history_{fingerprint}_{case_ref}"
+    history = st.session_state.setdefault(thread_key, [])
     if st.button("清空当前对话"):
         history.clear()
     for message in history:
         with st.chat_message(message["role"]):
             st.markdown(clean(message["content"]))
-    question = st.chat_input("输入你的问题……")
-    if question:
+
+    def ask_once(question):
         with st.chat_message("user"):
             st.write(question)
         with st.chat_message("assistant"):
@@ -1151,6 +1073,23 @@ def render_ai_advisor():
             show_meta(result)
         if not result.get("error"):
             history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
+
+    level_word = LEVEL_LABELS.get(str(row.get("预警等级")), str(row.get("预警等级") or "该等级"))
+    demo_questions = [
+        f"这条预警为什么是{level_word}？主要是什么因素导致的？",
+        "费用率在公开数据里有吗？系统是怎么处理的？",
+        "这条预警先核查哪些数据与口径？",
+        "按当前结论，下一步处置建议是什么？",
+    ]
+    st.caption("示例提问（点击即发问；等级文案随当前预警动态变化）：")
+    demo_cols = st.columns(2)
+    for i, demo_question in enumerate(demo_questions):
+        if demo_cols[i % 2].button(demo_question, key=f"advisor_demo_{i}"):
+            ask_once(demo_question)
+
+    question = st.chat_input("输入你的问题……")
+    if question:
+        ask_once(question)
 
 
 # 页面：处置跟踪
@@ -1187,12 +1126,14 @@ PAGE_MAP = {
     "预警中心": render_alert_center,
     "归因分析": render_attribution,
     "数据质量": render_quality_page,
-    "处置跟踪": render_cases_page,
-    "预警通知": render_notification_center,
+    "重点事项跟踪": render_cases_page,
+    "批量预警通知": render_notification_center,
     "行业对标": render_industry,
     "AI 风控顾问": render_ai_advisor,
     "系统设置": render_settings,
 }
+# 旧路由兼容：历史页面名（预警通知、处置跟踪）仍解析到同一页面函数。
+PAGE_MAP.update({legacy: PAGE_MAP[renamed] for legacy, renamed in LEGACY_PAGE_ALIASES.items()})
 
 if data_source == SOURCE_CHINA or page == "行业对标":
     theme.topbar("中国行业监测视图", "2020 – 2026.9", "国家统计局 / 金融监管总局 / 中国精算师协会")
@@ -1201,8 +1142,8 @@ elif data_source == SOURCE_UPLOAD:
 else:
     theme.topbar("车险经营监测数据集", "2011 年度", "SUSEP AUTOSEG 公开统计 · CASdatasets")
 
-DETAIL_PAGES = {"监测总览", "预警中心", "归因分析", "预警通知", "AI 风控顾问"}
-if data_source == SOURCE_CHINA and page in DETAIL_PAGES:
+DETAIL_PAGES = {"监测总览", "预警中心", "归因分析", "批量预警通知", "AI 风控顾问"}
+if data_source == SOURCE_CHINA and resolve_page(page) in DETAIL_PAGES:
     note("当前数据来源为“中国行业监测视图”，只含省级与全国公开统计，不含机构 × 车型明细，已切换为行业对标视图。"
          "如需查看明细预警，请在侧栏选择“车险经营监测数据集（SUSEP 2011）”或“上传机构数据”。")
     render_fn = render_industry

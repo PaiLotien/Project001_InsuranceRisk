@@ -35,7 +35,13 @@ BRANCH_TO_GEO = {
     "广西": "广西壮族自治区", "海南": "海南省", "重庆": "重庆市", "四川": "四川省",
     "贵州": "贵州省", "云南": "云南省", "陕西": "陕西省", "甘肃": "甘肃省", "青海": "青海省",
     "宁夏": "宁夏回族自治区", "新疆": "新疆维吾尔自治区", "青岛": "山东省", "宁波": "浙江省",
+    "台湾": "台湾省", "香港": "香港特别行政区", "澳门": "澳门特别行政区",
 }
+
+# 台、港、澳需要在地图上始终可见。仓库内的省级 GeoJSON 已带这三地的真实边界，
+# 因此无数据时只用这些既有坐标描一圈灰色轮廓；既不虚构边界，也不给它们填风险值。
+SPECIAL_GEO_NAMES = ("台湾省", "香港特别行政区", "澳门特别行政区")
+OUTLINE_COLOR = "#94a3b8"
 
 
 @st.cache_data
@@ -49,6 +55,46 @@ def load_china_geojson() -> dict:
 
 def _ring_area(ring):
     return sum(x1 * y2 - x2 * y1 for (x1, y1, *_), (x2, y2, *_) in zip(ring, ring[1:] + ring[:1]))
+
+
+def _geometry_rings(geometry: dict) -> list:
+    """取出 Polygon / MultiPolygon 里的全部环，其它几何类型返回空。"""
+    geometry_type = geometry.get("type")
+    coordinates = geometry.get("coordinates") or []
+    if geometry_type == "Polygon":
+        return list(coordinates)
+    if geometry_type == "MultiPolygon":
+        return [ring for polygon in coordinates for ring in polygon]
+    return []
+
+
+def _outline_traces(geojson: dict, names) -> list:
+    """按区域各生成一条灰色轮廓线，坐标只取 GeoJSON 里已有的边界点，不含任何数值。"""
+    traces = []
+    for name in names:
+        lons, lats = [], []
+        for feature in geojson.get("features", []):
+            if (feature.get("properties") or {}).get("name", "") != str(name):
+                continue
+            for ring in _geometry_rings(feature.get("geometry") or {}):
+                points = [(p[0], p[1]) for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if len(points) < 2:
+                    continue
+                if lons:
+                    lons.append(None)  # 断开线段，避免把不同岛屿或环连起来
+                    lats.append(None)
+                lons.extend(lon for lon, _ in points)
+                lats.extend(lat for _, lat in points)
+        if not lons:
+            continue
+        label = f"{name}：暂无监测数据"
+        traces.append(go.Scattergeo(
+            lon=lons, lat=lats, mode="lines",
+            line=dict(color=OUTLINE_COLOR, width=1.2),
+            name=str(name), text=[label] * len(lons),
+            hovertemplate="%{text}<extra></extra>", showlegend=False,
+        ))
+    return traces
 
 
 def _rewind_for_plotly(geojson: dict) -> dict:
@@ -100,8 +146,16 @@ def render_region_map(df: pd.DataFrame, focus_branch: str = "全辖", height: in
         if geo_name and row["机构"] not in ("深圳", "青岛", "宁波", "大连", "厦门"):
             score_by_geo[geo_name] = max(score_by_geo.get(geo_name, 0), float(row["风险值"]))
 
+    # 台/港/澳有数据时与其它省份一致填色；没有数据时从填色里摘出来，改用真实边界描灰。
+    present_names = {name for name in feature_names if name}
+    outlined = [name for name in SPECIAL_GEO_NAMES if name in present_names and name not in score_by_geo]
+    absent = [name for name in SPECIAL_GEO_NAMES if name not in present_names]
+    if absent:
+        st.warning("边界文件缺少" + "、".join(absent) + "，为避免虚构边界未绘制其轮廓。")
+
     # 未出现在数据中的省份设为正常基线，保证地图始终完整显示。
-    locations = [name for name in feature_names if name]
+    skip_fill = set(outlined)
+    locations = [name for name in feature_names if name and name not in skip_fill]
     z_values = [score_by_geo.get(name, 0) for name in locations]
     colorscale = [
         [0.0, "#e2e8f0"], [0.35, "#bae6fd"], [0.55, "#14b8a6"],
@@ -121,6 +175,8 @@ def render_region_map(df: pd.DataFrame, focus_branch: str = "全辖", height: in
         colorbar=dict(title="风险等级", tickvals=[0,1,2,3], ticktext=["正常","黄色","橙色","红色"], thickness=12, len=0.62),
         hovertemplate="%{location}<br>风险值：%{customdata:.1f}%<extra></extra>",
     ))
+    for outline in _outline_traces(geojson, outlined):
+        fig.add_trace(outline)
 
     # 叠加机构位置和预警数量，点击/切换省份后保留业务数据感知。
     points = []

@@ -20,3 +20,8 @@ knowledge_index/
 eval/results_*
 knowledge/项目文档/
 knowledge/配置规则/
+
+# 本地测试依赖（指定 venv 缺包时的 PYTHONPATH 目录，勿提交）
+_test_deps/
+.testdeps/
+knowledge/平台规则/系统业务规则.md

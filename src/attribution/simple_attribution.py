@@ -60,7 +60,7 @@ class AttrResult:
     """归因分析结果"""
     vehicle_type: str = ""
     matched_dimensions: list = field(default_factory=list)
-    cost_driver: str = ""  # "赔付驱动" / "费用驱动"
+    cost_driver: str = ""  # 成本构成比较标签："赔付占比更高" / "费用占比更高" / "两项基本相当"；不构成因果判断
     loss_ratio_pct: float = 0
     cost_ratio_pct: float = 0
     triggered_rules: list = field(default_factory=list)
@@ -69,6 +69,34 @@ class AttrResult:
     quantitative_analysis: dict = field(default_factory=dict)
     summary: str = ""
     items: list = field(default_factory=list)
+
+
+COMPOSITION_LABELS = ("赔付占比更高", "费用占比更高", "两项基本相当")
+
+
+def composition_compare(loss, cost):
+    """赔付率与成本率1（费用率假设）只作构成比较：缺失、非有限或双零返回空标签。"""
+    loss_ratio, cost_ratio = safe_float(loss), safe_float(cost)
+    if loss_ratio is None or cost_ratio is None:
+        return ""
+    if not (math.isfinite(loss_ratio) and math.isfinite(cost_ratio)):
+        return ""
+    if loss_ratio + cost_ratio <= 0:
+        return ""
+    if loss_ratio > cost_ratio:
+        return "赔付占比更高"
+    if cost_ratio > loss_ratio:
+        return "费用占比更高"
+    return "两项基本相当"
+
+
+def composition_counts(frame):
+    """批量成本构成计数，口径与单条 analyze 相同；缺失与双零单独计数，不算入任何一侧。"""
+    counts = {"total": int(len(frame)), **{label: 0 for label in COMPOSITION_LABELS}, "无法比较": 0}
+    for _, row in frame.iterrows():
+        label = composition_compare(row.get("预期赔付率"), row.get("成本率1"))
+        counts[label if label else "无法比较"] += 1
+    return counts
 
 
 def analyze(row, df_peer=None, *, yellow_threshold: float | None = None,
@@ -94,7 +122,7 @@ def analyze(row, df_peer=None, *, yellow_threshold: float | None = None,
                 "metric": dimension.get("metric", ""),
             })
 
-    # 成本构成只描述两项的占比，不是因果贡献度。
+    # 成本构成只描述两项的占比，不是因果贡献度；相等或缺失时不强行归因一侧。
     loss_ratio = safe_float(row.get("预期赔付率"))
     cost_ratio = safe_float(row.get("成本率1"))
     total = 0
@@ -108,25 +136,23 @@ def analyze(row, df_peer=None, *, yellow_threshold: float | None = None,
     if total > 0:
         result.loss_ratio_pct = round(loss_ratio / total * 100, 1)
         result.cost_ratio_pct = round(cost_ratio / total * 100, 1)
-        is_loss_driven = loss_ratio > cost_ratio
-        if is_loss_driven:
-            result.cost_driver = "赔付风险驱动"
-        else:
-            result.cost_driver = "费用成本驱动"
+        result.cost_driver = composition_compare(loss_ratio, cost_ratio)
+        loss_heavier = loss_ratio > cost_ratio
+        cost_heavier = cost_ratio > loss_ratio
 
         result.items.append(AttrItem(
             dimension="成本构成",
             factor_name="预期赔付率",
             contribution_pct=result.loss_ratio_pct,
             description=f"预期赔付率 {loss_ratio:.1f}%，占总成本率的 {result.loss_ratio_pct}%",
-            is_primary=is_loss_driven,
+            is_primary=loss_heavier,
         ))
         result.items.append(AttrItem(
             dimension="成本构成",
             factor_name="成本率1（费用率）",
             contribution_pct=result.cost_ratio_pct,
             description=f"成本率1 {cost_ratio:.1f}%，占总成本率的 {result.cost_ratio_pct}%",
-            is_primary=not is_loss_driven,
+            is_primary=cost_heavier,
         ))
 
     if vehicle_class:
@@ -232,11 +258,16 @@ def analyze(row, df_peer=None, *, yellow_threshold: float | None = None,
                 "检查该车型在该机构的核保政策是否需要收紧",
                 "按新续转维度拆分，排查是否存在逆选择",
             ])
-        elif total > 0:
+        elif total > 0 and cost_ratio > loss_ratio:
             suggestions.extend([
                 "检查该车型的市场费用率是否过高",
                 "评估是否需要调整渠道费用政策",
                 "对比同地区同车型的市场费用率水平",
+            ])
+        elif total > 0:
+            suggestions.extend([
+                "赔付与费用构成基本相当，两侧分别核查：先下钻频度与案均赔款，再复核费用假设",
+                "对比同车型正常分支的成本构成，确认差异是否来自单一分项",
             ])
         else:
             suggestions.append("建议人工下钻分析具体风险维度（机构/车型/新续转/渠道）")

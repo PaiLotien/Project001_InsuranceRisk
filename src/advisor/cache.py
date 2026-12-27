@@ -36,16 +36,44 @@ def data_fingerprint(context) -> str:
 
 def kb_version(index_dir: Path) -> str:
     """索引版本 = manifest 中各文件哈希 + 向量模型；索引不存在时返回 none。"""
+    key = str(index_dir)
+    try:
+        st = (Path(index_dir) / "manifest.json").stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _KB_MEMO.pop(key, None)
+        return "none"
+    hit = _KB_MEMO.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
     try:
         manifest = json.loads((Path(index_dir) / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return "none"
-    return _digest({"files": manifest.get("files", {}), "embed": manifest.get("embed_model")})[:16]
+    version = _digest({"files": manifest.get("files", {}), "embed": manifest.get("embed_model")})[:16]
+    _KB_MEMO[key] = (sig, version)
+    return version
+
+
+_KB_MEMO: dict[str, tuple[tuple[int, int], str]] = {}
 
 
 def skill_version(skills_dir: Path) -> str:
+    dir_key = str(skills_dir)
+    try:
+        stat_sig = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(Path(skills_dir).glob("*.md")))
+    except OSError:
+        stat_sig = ()
+    hit = _SKILL_MEMO.get(dir_key)
+    if hit is not None and hit[0] == stat_sig:
+        return hit[1]
     files = {p.name: p.read_bytes().hex() for p in sorted(Path(skills_dir).glob("*.md"))}
-    return _digest(files)[:16]
+    version = _digest(files)[:16]
+    _SKILL_MEMO[dir_key] = (stat_sig, version)
+    return version
+
+
+_SKILL_MEMO: dict[str, tuple[tuple, str]] = {}
 
 
 def make_key(question, context, *, kb: str, skill: str, model: str, json_mode: bool, extra=None) -> tuple[str, str]:

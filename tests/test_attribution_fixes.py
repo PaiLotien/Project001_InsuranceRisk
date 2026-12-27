@@ -14,8 +14,9 @@ from src.utils.helpers import safe_float
 
 
 @pytest.mark.parametrize("loss,cost,driver,loss_pct,cost_pct", [
-    (110, 0, "赔付风险驱动", 100.0, 0.0),
-    (0, 110, "费用成本驱动", 0.0, 100.0),
+    (110, 0, "赔付占比更高", 100.0, 0.0),
+    (0, 110, "费用占比更高", 0.0, 100.0),
+    (60, 60, "两项基本相当", 50.0, 50.0),
 ])
 def test_zero_cost_component_is_valid(loss, cost, driver, loss_pct, cost_pct):
     result = analyze(pd.Series({"车型": "家用车", "预期赔付率": loss,
@@ -24,6 +25,8 @@ def test_zero_cost_component_is_valid(loss, cost, driver, loss_pct, cost_pct):
     assert result.loss_ratio_pct == loss_pct
     assert result.cost_ratio_pct == cost_pct
     assert len([item for item in result.items if item.dimension == "成本构成"]) == 2
+    if driver == "两项基本相当":
+        assert not [item for item in result.items if item.dimension == "成本构成" and item.is_primary]
 
 
 @pytest.mark.parametrize("missing", [None, float("nan"), float("inf"), "bad"])

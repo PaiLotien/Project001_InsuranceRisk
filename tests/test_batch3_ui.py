@@ -16,7 +16,7 @@ from src.parser.excel_loader import read_excel
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "src/dashboard/streamlit_app.py"
-NAV = ['监测总览', '数据质量', '预警中心', '归因分析', '预警通知', '处置跟踪', '行业对标', 'AI 风控顾问', '系统设置']
+NAV = ['监测总览', '数据质量', '预警中心', '归因分析', '批量预警通知', '重点事项跟踪', '行业对标', 'AI 风控顾问', '系统设置']
 FORBIDDEN = re.compile(r"Demo|demo|测试|原型|演示|样例数据")
 CHINA = "中国行业监测视图（国家统计局 / 金融监管总局 / 精算师协会公开统计）"
 
@@ -111,7 +111,7 @@ def test_cases_page_creates_case_in_isolated_db(tmp_path):
             patch('src.alerts.lifecycle.DEFAULT_DB', tmp_path / 'cases.db'), \
             patch('src.dashboard.cases_panel.AlertLifecycle', lambda: AlertLifecycle(tmp_path / 'cases.db')):
         app = AppTest.from_file(APP, default_timeout=120).run()
-        app.sidebar.radio[0].set_value("处置跟踪").run()
+        app.sidebar.radio[0].set_value("重点事项跟踪").run()
         assert not app.exception
         next(t for t in app.text_input if t.label == "责任人").input("王经理").run()
         next(b for b in app.button if b.label == "新建处置单").click().run()
