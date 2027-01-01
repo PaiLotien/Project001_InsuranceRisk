@@ -43,6 +43,12 @@ def configured_thresholds(include_user=True) -> dict[str, float]:
     return result
 
 
+def record_thresholds(row, defaults=None):
+    limits = configured_thresholds() if defaults is None else defaults
+    return {level: matrix_threshold(row.get("机构", ""), row.get("车型", ""), rule, limits[level])
+            for level, rule in (("yellow", "R005"), ("orange", "R011"), ("red", "R010"))}
+
+
 def _level(value: float, thresholds: dict[str, float]) -> str:
     if pd.isna(value):
         return "normal"
@@ -84,10 +90,7 @@ def apply_alert_rules(df: pd.DataFrame, yellow_threshold: float | None = None) -
             thresholds["yellow"] = float(yellow_threshold)
         values = pd.to_numeric(out["预期成本率"], errors="coerce")
         out["预警等级"] = [
-            _level(value, {**thresholds,
-                'yellow':matrix_threshold(row.get('机构',''),row.get('车型',''),'R005',thresholds['yellow']),
-                'orange':matrix_threshold(row.get('机构',''),row.get('车型',''),'R011',thresholds['orange']),
-                'red':matrix_threshold(row.get('机构',''),row.get('车型',''),'R010',thresholds['red'])})
+            _level(value, record_thresholds(row, thresholds))
             for value,(_,row) in zip(values,out.iterrows())]
     else:
         out["预警等级"] = "normal"

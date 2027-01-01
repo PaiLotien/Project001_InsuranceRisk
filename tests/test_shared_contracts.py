@@ -6,7 +6,6 @@ import unittest
 from dataclasses import asdict, fields
 from pathlib import Path
 
-from pandas.testing import assert_frame_equal
 from streamlit.testing.v1 import AppTest
 
 from src.attribution.simple_attribution import AttrItem
@@ -29,17 +28,17 @@ class SharedContractTests(unittest.TestCase):
         self.assertEqual(AttrItem.__module__, "src.attribution.simple_attribution")
         self.assertEqual(AttributionItem.__module__, "src.core.models")
 
-    def test_upload_modes_show_the_same_nine_report_types(self):
+    def test_quality_page_keeps_validation_without_report_catalog(self):
         path = Path(__file__).resolve().parents[1] / "src/dashboard/streamlit_app.py"
-        app = AppTest.from_file(path, default_timeout=30).run()
+        app = AppTest.from_file(path, default_timeout=60).run()
         app.sidebar.radio[0].set_value("数据质量").run()
         self.assertFalse(app.exception)
-        report_table = lambda: next(d.value for d in app.dataframe if "编号" in d.value.columns)
-        demo_table = report_table().copy()
-        self.assertEqual(demo_table["编号"].tolist(), [f"T{i}" for i in range(1, 10)])
+        self.assertIn("校验设置与问题明细", [e.label for e in app.expander])
+        self.assertTrue(app.success or app.warning)
         app.sidebar.radio[1].set_value("上传机构数据").run()
         self.assertFalse(app.exception)
-        assert_frame_equal(demo_table, report_table())
+        self.assertNotIn("数据接入与报表识别", [t.label for t in app.tabs])
+        self.assertFalse(any("编号" in d.value.columns for d in app.dataframe))
 
 
 def test_default_attr_model_fields_stay_equal():

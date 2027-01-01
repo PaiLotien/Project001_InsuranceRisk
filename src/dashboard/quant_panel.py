@@ -86,7 +86,9 @@ def analyze_cells(cells, region):
             raise ValueError("无可比较基准或没有可分解的赔款差异")
         slices = additive_drilldown(expected, states, "赔款", dimensions=("机构", "车型"),
                                     top_n=max(10, len(states) * 3))
-        analysis["slice"] = {"slices": slices, "excluded": excluded}
+        delta = states["赔款"] - expected["赔款"]
+        changes = delta[states["机构"].eq(region)].groupby(states["车型"]).sum()
+        analysis["slice"] = {"slices": slices, "excluded": excluded, "vehicle_changes": changes.to_dict()}
     except ValueError as exc:
         analysis["reasons"]["slice"] = f"无法定位异常切片：{exc}"
     return analysis
@@ -110,8 +112,6 @@ def render_quantitative(df):
     cells, reason = prepare_cells(df)
     if cells is None:
         note(reason + " 不补造案件数或车年；“单条预警规则归因”栏目仍可查看原规则、成本构成对比与触发证据。")
-        if {"机构", "车型", "预期赔付率", "成本率1"}.issubset(df):
-            st.dataframe(present_frame(df[["机构", "车型", "预期赔付率", "成本率1"]]), hide_index=True, height=220)
         return
     regions = sorted(r for r in cells["机构"].unique() if r != PORTFOLIO)
     if not regions:
@@ -126,12 +126,13 @@ def render_quantitative(df):
     insight = quant_insight(region, analysis["log"], analysis["mix"], analysis["slice"], analysis["reasons"])
     st.markdown(
         f'<div class="ds-attribution-card" style="border-left:3px solid #0f766e;background:#ffffff;">'
-        f'<h3>总洞察</h3><p style="font-size:0.92rem;line-height:1.8;color:#334155;margin:0;">{insight["headline"]}</p></div>',
+        f'<h3>总洞察</h3><p style="font-size:0.92rem;line-height:1.8;color:#334155;margin:0;">{insight["headline"].removeprefix("总洞察：")}</p></div>',
         unsafe_allow_html=True)
     st.markdown('<div class="ds-section-title">三步证据链</div>', unsafe_allow_html=True)
     for step in insight["steps"]:
         if step["ok"]:
-            st.markdown(f"**{step['title']}**\n\n{step['text']}")
+            with st.expander(step["title"]):
+                st.write(step["text"])
         else:
             st.warning(f"{step['title']} 不可用：{step['reason']}")
     with st.expander("明细：图表、数据表与公式口径", expanded=False):

@@ -29,7 +29,7 @@ if _env_file.exists():
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.alerts.thresholds import apply_alert_rules, configured_thresholds, validation_summary, quality_details
+from src.alerts.thresholds import apply_alert_rules, configured_thresholds, record_thresholds, validation_summary, quality_details
 from src.dashboard.history_panel import render_history_panel
 from src.dashboard.batch_panel import render_batch_status
 from src.parser.upload_data import UploadReadError, read_uploaded_data, list_upload_sheets
@@ -470,7 +470,7 @@ def render_alert_center():
     render_batch_status()
     yellow = st.session_state.get("yellow_alert_threshold", configured_thresholds()["yellow"])
     df, source_label = get_usable_data()
-    page_title("预警中心", "异常总览 · 指标明细 · 统计异常与历史趋势")
+    page_title("预警中心", "异常总览 · 统计异常与历史趋势")
     if df.empty:
         no_data_hint()
         return
@@ -482,7 +482,7 @@ def render_alert_center():
         ("正常", stats["total_records"] - stats["total_alerts"], "件", "", ""),
     ])
     alert_df = df[df["预警等级"].isin(["red", "orange", "yellow"])].copy()
-    tabs = st.tabs(["异常总览", "指标明细", "统计异常与历史趋势"])
+    tabs = st.tabs(["异常总览", "统计异常与历史趋势"])
 
     with tabs[0]:
         section("已出现异常（规则预警已触发，默认合并展示）")
@@ -552,10 +552,10 @@ def render_alert_center():
                         ["机构", "车型", "签单保费_万元", "预期赔付率", "成本率1", "预期成本率", "预警等级"],
                         hide_index=True, use_container_width=True, height=360)
 
-    with tabs[1]:
-        render_metrics_table(df, source_label)
+        with st.expander("按机构、等级和车型查询全部指标"):
+            render_metrics_table(df, source_label)
 
-    with tabs[2]:
+    with tabs[1]:
         note("统计异常仅补充规则预警和质量校验，基于预期成本率的同车型偏离；不是因果贡献，不改变业务等级。偏低异常也可能是数据问题。")
         from src.monitoring.anomaly import score_anomalies
         reference = _risk_reference(df)
@@ -581,48 +581,50 @@ def render_alert_center():
 
 # 页面：数据质量
 def render_quality_page():
-    page_title("数据质量", "智能校验 · 问题定位 · 报表接入识别")
-    df, source_label = get_usable_data()
-    tabs = st.tabs(["质量校验", "数据接入与报表识别"])
-    with tabs[0]:
-        if df.empty:
-            no_data_hint()
-        else:
-            render_quality(df)
-    with tabs[1]:
-        render_upload_and_sheets()
+    page_title("数据质量", "校验结果与问题定位")
+    df, _ = get_usable_data()
+    if df.empty:
+        no_data_hint()
+    else:
+        render_quality(df)
 
 
 def render_quality(df):
-    from src.validation.schema import top3
+    summary = st.container()
+    with st.expander("校验设置与问题明细"):
+        _quality_details(df, summary)
+
+
+def _quality_details(df, summary):
     tolerance = st.number_input("保费占比容忍误差（百分点）", 0.0, 10.0, st.session_state.get("dq_share_tolerance",1.0), 0.1, key="premium_tolerance")
     st.session_state["dq_share_tolerance"] = tolerance
     issues = quality_issue_frame(df)
     raw = pd.DataFrame(df.attrs.get("raw_validation_rows", df.to_dict("records")))
+    local_issues = issues
+    if data_source == SOURCE_UPLOAD and uploaded_file and uploaded_file.name.lower().endswith(".xlsx"):
+        try:
+            report, cross = cross_check(uploaded_file.getvalue())
+            if not report.empty:
+                st.caption("T2 与 T7 当月签单保费对账")
+                show_dataframe(report, hide_index=True)
+            if not cross.empty:
+                issues = pd.concat([issues, cross], ignore_index=True)
+        except Exception:
+            logger.exception("跨表校验未完成")
+            summary.warning("跨表校验未完成，以下仅显示当前表结果。")
     checks = issues[issues["rule_id"].eq("DQ001")].copy()
     from src.validation.schema import rule_coverage
     coverage = rule_coverage(raw)
     if not coverage.empty:
         with st.expander("未执行的规则（缺少适用口径）"):
             show_dataframe(coverage, hide_index=True)
-    errors = int((issues["severity"] == "error").sum()) if not issues.empty else 0
-    failed = len(checks)
-    kpi_row([
-        ("智能校验问题", len(issues), "项", "orange" if len(issues) else "", "按行列定位"),
-        ("其中错误级", errors, "项", "red" if errors else "", ""),
-        ("涉及字段", issues["column"].nunique() if not issues.empty else 0, "个", "slate", ""),
-        ("DQ001 未通过分组", failed, "组", "red" if failed else "", f"容忍 ±{tolerance:g} 个百分点"),
-    ])
-    section("主要三项问题（TOP3）")
-    top = top3(issues)
-    if not top:
-        st.success("未发现智能校验问题。")
+    if issues.empty:
+        summary.success("已执行的校验未发现异常。")
     else:
-        cols = st.columns(3)
-        for col, item in zip(cols, top):
-            from html import escape
-            col.markdown(f'<div class="irds-card"><h4>{escape(str(item["rule_id"]))} · {item["count"]} 处</h4>'
-                         f'<p>{escape(str(item["message"]))}</p></div>', unsafe_allow_html=True)
+        costs = issues[issues["column"].isin(["原表预期成本率", "预期成本率"])]
+        first = (costs if not costs.empty else issues).iloc[0]
+        where = f"第 {first['row']} 行 · " if pd.notna(first["row"]) else ""
+        summary.warning(f"{where}{first['message']}（共 {len(issues)} 项，展开查看明细）")
     section("问题明细（定位到行和字段）")
     if issues.empty:
         st.caption("无问题明细。")
@@ -631,7 +633,7 @@ def render_quality(df):
         view = mask_missing(display_frame(issues))
         st.dataframe(view.style.apply(lambda r: [f"background-color: {sev_color.get(r.get('严重程度'), '')}" if c == "严重程度" else "" for c in r.index], axis=1).format(na_rep="—"),
                      hide_index=True, use_container_width=True, height=300)
-        located = _issue_cells(raw, issues)
+        located = _issue_cells(raw, local_issues)
         if located is not None:
             section("问题单元格高亮")
             frame, marks = located
@@ -681,7 +683,11 @@ def render_attribution():
     # 仿预警中心：顶层两个可切换栏目，定量与单条规则归因互不混排。
     tab_quant, tab_rule = st.tabs(["定量归因 · 对标其他地区", "单条预警规则归因"])
     with tab_quant:
-        render_quantitative(df)
+        if data_source != SOURCE_OFFICIAL and st.toggle("用巴西公开数据演示定量归因", key="quant_brazil"):
+            st.info("仅本栏使用巴西 SUSEP 2011 年数据，金额单位为雷亚尔。单条归因和 AI 顾问仍使用当前报表。")
+            render_quantitative(load_official_dataset().copy())
+        else:
+            render_quantitative(df)
     with tab_rule:
         render_rule_attribution(df, source_label)
 
@@ -692,16 +698,14 @@ def render_rule_attribution(df, source_label):
         st.success("无预警触发，无需归因分析。")
         return
 
-    # 预警汇总：保留、移至顶部、弱化为一行说明；仅成本构成比较，不作因果判断。
     from src.attribution.simple_attribution import composition_counts
     summary = composition_counts(alert_df)
-    st.caption(
-        f"预警汇总：共 {summary['total']} 条。成本构成比较（非因果）："
-        f"赔付占比更高 {summary['赔付占比更高']} 条、费用占比更高 {summary['费用占比更高']} 条、"
-        f"两项基本相当 {summary['两项基本相当']} 条、缺失或双零无法比较 {summary['无法比较']} 条。"
-        f"默认公开数据集的成本率1为假设费用率（待业务校准），不是实际费用统计。数据来源：{source_label}。"
-    )
-    rule_legend()
+    total = summary["total"]
+    shares = [f"{name} {summary[name]} 条（{summary[name]/total:.1%}）"
+              for name in ("赔付占比更高", "费用占比更高", "两项基本相当", "无法比较") if summary[name]]
+    st.markdown(f"**预警汇总 · 共 {total} 条**　" + "　".join(shares))
+    st.caption(f"来源：{source_label}。成本构成比较不代表因果。" +
+               ("公开数据采用假设费用率。" if data_source == SOURCE_OFFICIAL else ""))
 
     col1, col2 = st.columns(2)
     with col1:
@@ -741,156 +745,36 @@ def render_rule_attribution(df, source_label):
     st.divider()
 
     # ---- 调用新归因引擎 ----
-    from src.attribution.simple_attribution import analyze, _match_vehicle_type, get_rules
-    from src.config.threshold_store import load_tri_thresholds, save_tri_thresholds
+    from src.attribution.simple_attribution import analyze, get_rules
+    from src.config.threshold_store import load_tri_thresholds
     reference = {**get_rules().get("tri_factor_analysis", {}).get("reference_thresholds", {}), **load_tri_thresholds()}
-    with st.expander("三要素参考阈值设置"):
-        frequency_limit = st.number_input("出险频度参考阈值（%）", min_value=0.0,
-                                         value=float(reference.get("claim_frequency_percent", 25)), key="tri_frequency")
-        premium_limit = st.number_input("单均保费参考阈值（元）", min_value=0.0,
-                                       value=float(reference.get("average_premium_yuan", 2000)), key="tri_premium")
-        save_tri_thresholds({"claim_frequency_percent":frequency_limit,"average_premium_yuan":premium_limit})
-        st.caption("25% 和 2000 元暂为参考值，未找到已确认的业务口径；可按调研结论调整，不据此宣称同比恶化。")
-    yellow_threshold = st.session_state.get("yellow_alert_threshold", configured_thresholds()["yellow"])
+    frequency_limit = st.session_state.get("tri_frequency", float(reference.get("claim_frequency_percent", 25)))
+    premium_limit = st.session_state.get("tri_premium", float(reference.get("average_premium_yuan", 2000)))
+    yellow_threshold = record_thresholds(selected)["yellow"]
     analysis_row = selected.copy()
     if data_source == SOURCE_OFFICIAL:
-        st.info("公开巴西数据的单均保费和频度以承保车年为分母、金额为巴西雷亚尔，不适用国内件均阈值。")
         analysis_row["单均保费_元"] = None
         analysis_row["累计出险频度"] = None
     result = analyze(analysis_row, df, yellow_threshold=yellow_threshold,
                      frequency_threshold=frequency_limit, premium_threshold=premium_limit)
 
     from src.dashboard.case_detail import render_case_detail
-    render_case_detail(selected, df, result, source_label, yellow_threshold,
-                       frequency_limit, premium_limit)
+    render_case_detail(selected, df, result, source_label,
+                       frequency_limit, premium_limit, rule_legend, data_source == SOURCE_OFFICIAL)
 
 
-# 数据上传与报表识别
-def render_upload_and_sheets():
-    section("数据接入与报表识别")
-
-    sheet_info = [
-        ("T1", "车型日成本率", "出单日期", "深度解析"),
-        ("T2", "日/月/年成本率", "出单日期", "深度解析"),
-        ("T3", "全周期出险频度进度", "生效日期", "结构识别"),
-        ("T4", "团车车型跟踪", "出单日期", "结构识别"),
-        ("T5", "费用进度监控", "生效日期", "结构识别"),
-        ("T6", "商业车单均保费进度", "生效日期", "结构识别"),
-        ("T7", "机构日平台", "出单日期", "结构识别"),
-        ("T8", "全周期赔付率日跟踪", "生效日期", "结构识别"),
-        ("T9", "私家车新续转", "出单日期", "结构识别"),
-    ]
-    wb = None
-    source_label = ""
-
-    if data_source == SOURCE_UPLOAD:
-        uploaded = uploaded_file
-        if uploaded:
-            if uploaded.name.lower().endswith(".csv"):
-                st.info("CSV 为单表输入，仅上传单表时，不触发跨表一致性校验。")
-                try:
-                    show_dataframe(read_uploaded_data(uploaded), hide_index=True, use_container_width=True)
-                except ValueError as exc:
-                    st.error(str(exc))
-                return
-            import openpyxl
-            try:
-                uploaded.seek(0)
-                wb = openpyxl.load_workbook(uploaded, data_only=True)
-                source_label = f"上传文件：{uploaded.name}"
-            except Exception as e:
-                logger.exception("读取上传报表结构失败")
-                st.error(f"文件读取失败：{e}")
-    else:
-        st.info(
-            "当前为“车险经营监测数据集（SUSEP 2011）”。接入机构报表时，请在侧栏数据来源中选择“上传机构数据”，"
-            "系统将自动识别以下 9 类报表结构。"
-        )
-        st.divider()
-        section("支持的报表类型（9 类）")
-
-        show_dataframe(
-            pd.DataFrame(sheet_info, columns=["编号", "报表名称", "时间口径", "解析状态"]),
-            use_container_width=True, hide_index=True,
-        )
-        return
-
-    if wb is None:
-        st.info("请在侧栏上传机构报表（Excel / CSV）以开始识别。")
-        st.divider()
-        show_dataframe(
-            pd.DataFrame(sheet_info, columns=["编号", "报表名称", "时间口径", "解析状态"]),
-            use_container_width=True, hide_index=True,
-        )
-        return
-
-    st.success(f"文件已加载：{source_label}")
-
-    from src.parser.excel_loader import get_sheet_names
-    from src.parser.sheet_detector import analyze_all_sheets
-
-    sheet_names = get_sheet_names(wb)
-    sheet_metas = analyze_all_sheets(wb)
-
-    st.markdown(f'<div class="ds-section-title">报表概览（共 {len(sheet_names)} 张）</div>', unsafe_allow_html=True)
-    overview_data = []
-    for meta in sheet_metas:
-        overview_data.append({
-            "报表名称": meta.sheet_name,
-            "报表类型": meta.report_type.value,
-            "物理行数": wb[meta.sheet_name].max_row,
-            "非空行数": meta.row_count,
-            "列数": meta.col_count,
-            "可解析": "是" if meta.is_parseable else "部分",
-            "说明": meta.parse_note,
-        })
-    show_dataframe(pd.DataFrame(overview_data), use_container_width=True, hide_index=True)
-
-    st.markdown('<div class="ds-section-title">跨表数据质量校验 / 跨表校验</div>', unsafe_allow_html=True)
-    inputs, dq002_result = run_dq002(wb)
-    if inputs.ready:
-        from src.validation.cross_report import cross_report_issues
-        from src.validation.schema import top3
-        cross_issues=cross_report_issues(inputs.t2,inputs.t7)
-        st.write('跨表主要三项问题',top3(cross_issues))
-        with st.expander('跨表问题定位'): show_dataframe(cross_issues,hide_index=True)
-    if inputs.ready:
-        st.caption("DQ002：只比较 T2 的“签单保费-当月”与 T7 的“月签单保费”；抽取不到这两个明确时间口径时不会臆造结论。")
-        show_dataframe(dq002_result, use_container_width=True, hide_index=True)
-    else:
-        st.info("仅上传单表时，不触发跨表一致性校验。DQ002 需要同口径的 T2 当月签单保费和 T7 月签单保费。")
-    for note in inputs.notes:
-        st.caption(f"校验说明：{note}")
-
-    st.markdown('<div class="ds-section-title">报表详情</div>', unsafe_allow_html=True)
-    for meta in sheet_metas:
-        status_icon = "✓" if meta.is_parseable else "○"
-        with st.expander(f"{status_icon} {meta.sheet_name} ({meta.row_count} 行 × {meta.col_count} 列)"):
-            col1, col2 = st.columns(2)
-            with col1:
-                st.write(f"**报表类型**：{meta.report_type.value}")
-                st.write(f"**可深度解析**：{'是' if meta.is_parseable else '否'}")
-                st.write(f"**说明**：{meta.parse_note}")
-            with col2:
-                if meta.metadata:
-                    st.write("**元数据**：")
-                    for k, v in meta.metadata.items():
-                        st.write(f"- {k}: {v}")
-            if meta.report_type.value in ("T1", "T2"):
-                from src.parser.table_blocks import read_table_blocks
-                blocks = read_table_blocks(wb[meta.sheet_name])
-                st.caption(f"识别到 {len(blocks)} 个数据区块；物理行数包含标题、空白和注释，不等于数据记录数。")
-                for number, block in enumerate(blocks, 1):
-                    if not block.empty:
-                        st.markdown(f"**区块 {number} · {block.iloc[0]['表类型']}**")
-                        show_dataframe(block, hide_index=True, use_container_width=True)
-            # 非 T1/T2 表不强行套用核心指标规则，但允许用户查看前几行，
-            # 这样“结构识别”和“可用数据预览”是两个清晰边界。
-            if meta.report_type.value not in ("T1", "T2"):
-                from src.parser.excel_loader import read_excel
-                preview = read_excel(uploaded, sheet_name=meta.sheet_name, header=None, nrows=12)
-                st.caption("该报表当前为结构识别模式，以下为原始前 12 行预览。")
-                show_dataframe(preview, use_container_width=True, hide_index=True)
+@st.cache_data(show_spinner=False)
+def cross_check(contents):
+    import openpyxl
+    from io import BytesIO
+    from src.validation.cross_report import cross_report_issues
+    book = openpyxl.load_workbook(BytesIO(contents), data_only=True)
+    try:
+        inputs, report = run_dq002(book)
+        issues = cross_report_issues(inputs.t2, inputs.t7) if inputs.ready else pd.DataFrame()
+        return report, issues
+    finally:
+        book.close()
 
 
 # 页面：预警通知
@@ -931,37 +815,38 @@ def render_ai_advisor():
     from src.advisor import rag
 
     page_title("AI 风控顾问", "本地模型 · 知识库检索 · 引用溯源 · 数据不出本机")
-    health = advisor_health()
-    state = lambda ok: "在线" if ok else "未就绪"
-    kpi_row([
-        ("本地模型服务", state(health["online"]), "", "" if health["online"] else "orange", rag.CHAT_MODEL),
-        ("对话模型", state(health["chat_model"]), "", "" if health["chat_model"] else "orange", ""),
-        ("向量模型", state(health["embed_model"]), "", "" if health["embed_model"] else "orange", ""),
-        ("知识库索引", "需更新" if health["stale"] else "最新", "", "orange" if health["stale"] else "", f"{len(health['manifest'].get('files', {}))} 个文件"),
-    ])
-    if not health["online"]:
-        st.warning(f"本机模型服务未连接（{rag.OLLAMA_BASE}）：请先在本机运行 ollama serve；规则预警、看板和导出不受影响。")
-    elif not (health["chat_model"] and health["embed_model"]):
-        missing = [m for m, ok in [(rag.CHAT_MODEL, health["chat_model"]), (rag.EMBED_MODEL, health["embed_model"])] if not ok]
-        st.warning("本机未安装模型：" + "、".join(missing) + "（ollama pull / ollama create 安装后刷新页面）")
-    if health["stale"]:
-        st.warning("知识库未构建或已过期")
-        if st.button("重建知识库"):
-            try:
-                with st.status("构建本地知识库"):
-                    rebuild_index()
+    with st.expander("模型、索引与知识库管理"):
+        health = advisor_health()
+        state = lambda ok: "在线" if ok else "未就绪"
+        kpi_row([
+            ("本地模型服务", state(health["online"]), "", "" if health["online"] else "orange", rag.CHAT_MODEL),
+            ("对话模型", state(health["chat_model"]), "", "" if health["chat_model"] else "orange", ""),
+            ("向量模型", state(health["embed_model"]), "", "" if health["embed_model"] else "orange", ""),
+            ("知识库索引", "需更新" if health["stale"] else "最新", "", "orange" if health["stale"] else "", f"{len(health['manifest'].get('files', {}))} 个文件"),
+        ])
+        if not health["online"]:
+            st.warning(f"本机模型服务未连接（{rag.OLLAMA_BASE}）：请先在本机运行 ollama serve；规则预警、看板和导出不受影响。")
+        elif not (health["chat_model"] and health["embed_model"]):
+            missing = [m for m, ok in [(rag.CHAT_MODEL, health["chat_model"]), (rag.EMBED_MODEL, health["embed_model"])] if not ok]
+            st.warning("本机未安装模型：" + "、".join(missing) + "（ollama pull / ollama create 安装后刷新页面）")
+        if health["stale"]:
+            st.warning("知识库未构建或已过期")
+            if st.button("重建知识库"):
+                try:
+                    with st.status("构建本地知识库"):
+                        rebuild_index()
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"本地索引构建失败：{exc}")
+        with st.expander("管理员：Skill 与知识文件"):
+            st.json(health["manifest"], expanded=False)
+            st.json(rag.load_skills()[1])
+            st.write(sorted(health["manifest"].get("files", {})))
+            stats = cache_stats()
+            st.caption(f"本地答案缓存：{stats['entries']} 条，累计命中 {stats['hits']} 次（知识库、Skill、模型或系统数据变化后自动失效）")
+            if st.button("清空答案缓存"):
+                clear_cache()
                 st.rerun()
-            except Exception as exc:
-                st.error(f"本地索引构建失败：{exc}")
-    with st.expander("管理员：Skill 与知识文件"):
-        st.json(health["manifest"], expanded=False)
-        st.json(rag.load_skills()[1])
-        st.write(sorted(health["manifest"].get("files", {})))
-        stats = cache_stats()
-        st.caption(f"本地答案缓存：{stats['entries']} 条，累计命中 {stats['hits']} 次（知识库、Skill、模型或系统数据变化后自动失效）")
-        if st.button("清空答案缓存"):
-            clear_cache()
-            st.rerun()
     df, source_label = get_usable_data()
     if df.empty:
         st.info("请选择数据源")
@@ -981,13 +866,16 @@ def render_ai_advisor():
     from src.advisor.service import source_title, readable_excerpt
     from src.alerts.lifecycle import AlertLifecycle
     row = alerts.iloc[idx].to_dict()
-    context = verified_context(row, configured_thresholds(), monitoring_context(df, row), source_label)
-    show_dataframe(pd.DataFrame(context.items(), columns=["系统依据", "值"]), hide_index=True)
+    context = verified_context(row, record_thresholds(row), monitoring_context(df, row), source_label)
+    st.markdown(f"**{row['机构']} · {row['车型']}** ｜ {ALERT_LABELS.get(row['预警等级'], row['预警等级'])} ｜ "
+                f"预期成本率 {context.get('预期成本率', '—')} ｜ {row.get('触发规则', '')}")
+    with st.expander("系统依据与同车型对照"):
+        show_dataframe(pd.DataFrame(context.items(), columns=["系统依据", "值"]), hide_index=True)
     case_ref = f"{row.get('机构')}/{row.get('车型')}/{row.get('触发规则') or row.get('预警等级')}"
     ref = f"{case_ref}/{row.get('统计日期', row.get('期间', '未标注期间'))}/{source_label}"
     fingerprint = data_fingerprint(context)
     archive = ExplanationArchive()
-    clean = lambda value: re.sub(r"\[(K\d+|系统查表|系统)\]", "", str(value))
+    clean = lambda value: re.sub(r"\[(K编号|K\d+|系统查表|系统)\]", "", str(value))
 
     def show_meta(meta):
         if meta.get("error"):

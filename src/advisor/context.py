@@ -17,7 +17,10 @@ def build_alert_context(row, thresholds, attribution=None, source_label=""):
             if any(s in key for s in ["率", "占比", "频度", "阈值"]):
                 return f"{value:.1f}%"
             if any(s in key for s in ["保费", "赔款", "金额"]):
-                return f"{value:,.0f} " + ("万元" if "万元" in key else "元")
+                unit = "雷亚尔" if "SUSEP" in source_label else "元"
+                if "万元" in key:
+                    return f"{value:,.2f} 万{unit}"
+                return f"{value:,.2f}".rstrip("0").rstrip(".") + " " + unit
             return str(value)
         return str(value)
 
@@ -72,6 +75,9 @@ def monitoring_context(frame, row):
     from src.utils.helpers import detail_frame
     data = detail_frame(frame)
     data = data[data["机构"].ne("全辖")].copy()
+    for period in ("统计日期", "期间"):
+        if period in data and pd.notna(row.get(period)):
+            data = data[data[period].eq(row[period])]
     branch, vehicle = row.get("机构"), row.get("车型")
     current = data if branch == "全辖" else data[data["机构"].eq(branch)]
     out = {"地区监测单元数": len(current)}
@@ -95,6 +101,9 @@ def monitoring_context(frame, row):
         mean = float((v[ok]*w[ok]).sum()/w[ok].sum())
         diff = float(actual)-mean
         unit = "元（与原数据一致）" if col.endswith("_元") else "个百分点"
+        if col.endswith("_元") and "SUSEP" in str(row.get("数据来源", "")):
+            unit = "雷亚尔"
+        out[f"对照差额_{col}"] = f"{diff:+.2f} {unit}"
         out[f"同车型正常分支{col}（签单保费加权）"] = (
             f"{mean:.2f}{'（金额单位随数据源）' if col.endswith('_元') else '%'}；"
             f"当前{'高于' if diff>0 else '低于' if diff<0 else '等于'}基准，差额 {abs(diff):.2f} {unit}；"
@@ -145,6 +154,7 @@ def verified_context(row, thresholds, attribution=None, source_label=""):
         no_claim = False
         try: no_claim = float(freq) == 0
         except (TypeError, ValueError): pass
+    result["公开数据费用假设"] = "SUSEP/AUTOSEG 未提供真实费用率，演示按车型暂用 24–30%，待业务校准。"
     if no_claim:
         result["赔案边界"] = "当前赔案数或出险频度为零；没有证据认定出险频度及案均赔款双重冲击。预期赔付率不同于实际赔款。"
     return result
@@ -169,6 +179,10 @@ def deterministic_answer(question, context, json_mode=False):
                 "suggestions": ["核对预期赔付率估计和费用率来源，按触发规则检查对应指标。"] if boundary else
                                ["核对触发规则、指标口径与同车型正常分支，排查数据与经营因素。"],
                 "uncertainty": [ctx.get("数据分母口径", "查看原始报表确认指标口径。")], "refused": False}
+    from src.advisor.case_answers import case_answer
+    answer = case_answer(question, ctx, level, comparisons)
+    if answer:
+        return answer
     if re.search(r"费用率|成本率1", question) and re.search(r"高|低|合理|正常", question):
         value = ctx.get("成本率1", "数据不足")
         peer = ctx.get("同车型正常分支成本率1（签单保费加权）", "没有同口径正常分支基准，不能判断高低。")

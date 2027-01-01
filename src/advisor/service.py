@@ -190,6 +190,7 @@ def _messages(question, hits, context, history, json_mode, facts=None):
 
 
 def _nums(text: str) -> set[float]:
+    text = re.sub(r"成本率\s*1(?![\d.%])", "费用率", str(text))
     text = re.sub(r"\[[^\]]*\]|K\d+|R\d{3}|C\d{3}|DQ\d+", " ", str(text))
     # 版本 / 批次标签不是数值（如“11.1 修复”“11.1反馈”“2020 版”“第3批”）
     text = re.sub(r"\d+(?:\.\d+)?\s*(?:版|反馈|修复|批)|第\s*\d+\s*批", " ", text)
@@ -280,6 +281,7 @@ CACHED_FIELDS = ("raw", "hits", "citations", "invalid_citations", "untraced_numb
 
 
 def _finish(meta, raw, context, question, start, json_mode):
+    raw = raw.replace("[K编号]", "")
     meta["raw"] = raw
     facts = meta.get("lookup") or []
     valid = {h["cite"] for h in meta["hits"]} | {"系统"} | ({LOOKUP_CITE} if facts else set())
@@ -312,7 +314,10 @@ def _finish(meta, raw, context, question, start, json_mode):
         "未标注来源" if not cited or (json_mode and not data["evidence"]) else "引用编号有效（仍需业务复核）"
     )
     pool = question + " " + json.dumps(context, ensure_ascii=False) + " " + " ".join(h["text"] for h in meta["hits"])
-    numbers = lambda s: set(re.findall(r"(?<![\w])[-+]?\d+(?:\.\d+)?", re.sub(r"K\d+", "", s)))
+    def numbers(s):
+        s = re.sub(r"成本率\s*1(?![\d.%])|\[K\d+\]|R\d{3}|DQ\d+", " ", s)
+        s = re.sub(r"(?<=\d),(?=\d{3})", "", s)
+        return {f"{float(v):g}" for v in re.findall(r"(?<![\d.])[-+]?\d+(?:\.\d+)?", s)}
     pool += " " + render_facts(facts)
     meta["untraced_numbers"] = sorted(numbers(raw) - numbers(pool))
     meta["lookup_mismatch"] = lookup_mismatch(raw, facts, question, context)

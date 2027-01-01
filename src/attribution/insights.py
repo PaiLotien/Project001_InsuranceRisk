@@ -137,38 +137,37 @@ def headline(region, log_payload, mix_payload, slice_payload, steps):
     if usable == 0:
         return f"总洞察：{region} 当前缺少可用的定量分解证据（三步证据链均标注原因），无法给出总体判断，不补造结论。"
     clauses = []
-    if mix_payload:
-        total = mix_payload["result"]["total_change"]
-        if _near_zero(total, 1e-9):
-            clauses.append(f"{region} 已决经验赔付率与其他地区基本持平")
-        else:
-            clauses.append(f"{region} 已决经验赔付率较其他地区{'高' if total > 0 else '低'} "
-                           f"{abs(total) * 100:.2f} 个百分点")
-    elif log_payload and not log_payload["result"].get("fallback"):
-        gap = log_payload["cur"]["预期赔付率"] - log_payload["base"]["预期赔付率"]
-        if _near_zero(gap, 1e-9):
-            clauses.append(f"{region} 已决经验赔付率与其他地区基本持平")
-        else:
-            clauses.append(f"{region} 已决经验赔付率较其他地区{'高' if gap > 0 else '低'} {abs(gap):.1f} 个百分点")
     if log_payload and not log_payload["result"].get("fallback"):
-        contributions = log_payload["result"]["contributions"]
-        top_name, top_value = max(contributions.items(), key=lambda kv: abs(kv[1]))
-        if _near_zero(top_value):
-            clauses.append("三要素贡献均接近零")
-        else:
-            clauses.append(f"三要素中{top_name}贡献最大（对数×100 {_fmt(top_value * 100, 1)}，"
-                           f"{'推高' if top_value > 0 else '压低'}）")
+        cur, base = log_payload["cur"], log_payload["base"]
+        freq = cur["累计出险频度"] - base["累计出险频度"]
+        loss = cur["案均赔款"] - base["案均赔款"]
+        if not _near_zero(freq) and not _near_zero(loss):
+            clauses.append(("高频" if freq > 0 else "低频") + ("高损" if loss > 0 else "低损"))
+        elif not _near_zero(freq):
+            clauses.append("出险更频繁" if freq > 0 else "出险较少")
+        elif not _near_zero(loss):
+            clauses.append("案均赔款偏高" if loss > 0 else "案均赔款偏低")
     if mix_payload:
         result = mix_payload["result"]
-        if abs(result["rate"] - result["mix"]) <= 1e-9:
-            clauses.append("结构效应与自身效应量级相当")
+        gap = result["total_change"]
+        if _near_zero(gap, 1e-9):
+            clauses.append("赔付率与其他地区持平")
         else:
-            clauses.append(f"以{'自身效应' if abs(result['rate']) > abs(result['mix']) else '结构效应'}为主")
-    if slice_payload and slice_payload.get("slices"):
-        top = slice_payload["slices"][0]
-        label = " × ".join(f"{k}={v}" for k, v in top["dimensions"].items())
-        clauses.append(f"综合得分首位切片 {label}")
-    return "总洞察：" + "；".join(clauses) + f"。（三步证据链可用 {usable}/3，详见下方分步说明；以上为构成与差异描述，不是因果结论。）"
+            direction = "高" if gap > 0 else "低"
+            diff = abs(result["rate"]) - abs(result["mix"])
+            main = "结构与自身影响相当" if _near_zero(diff) else (
+                f"主要是同类车赔付率更{direction}" if diff > 0 else "差异主要来自车型结构")
+            clauses.append(f"赔付率较其他地区{direction}，{main}")
+    changes = (slice_payload or {}).get("vehicle_changes", {})
+    if changes:
+        vehicle = max(changes, key=changes.get)
+        if changes[vehicle] > 0:
+            prefix = "可比车型合计有结余，但" if sum(changes.values()) < 0 else ""
+            clauses.append(f"{prefix}{vehicle}赔款超额最多")
+        else:
+            clauses.append("可比车型均未超额")
+    suffix = f"（可用 {usable}/3）" if usable < 3 else ""
+    return f"总洞察：{region} · " + "；".join(clauses or ["请查看可用分项"]) + "。" + suffix
 
 
 def quant_insight(region, log_payload=None, mix_payload=None, slice_payload=None, reasons=None):

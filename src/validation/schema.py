@@ -98,7 +98,14 @@ def validate_frame(frame, sheet="", first_data_row=2, report="T2", share_toleran
             expected = a + b if rule["operation"] == "sum" else a.div(b.where(b.ne(0))) * 100
             actual = pd.to_numeric(df[col], errors="coerce")
             bad = ~np.isfinite(expected) | ~np.isfinite(actual) | (actual - expected).abs().gt(rule["tolerance"])
-            add(rule, list(np.flatnonzero(bad)), col, rule["name"])
+            for i in np.flatnonzero(bad):
+                message = rule["name"]
+                if col == "预期成本率" and np.isfinite(expected.iloc[i]) and np.isfinite(actual.iloc[i]):
+                    row = df.iloc[i]
+                    message = (f"{row.get('机构', '')} {row.get('车型', '')}：原表成本率 {actual.iloc[i]:g}%，"
+                               f"赔付率 {a.iloc[i]:g}% + 费用率 {b.iloc[i]:g}% = {expected.iloc[i]:g}%，"
+                               f"原表与计算值相差 {actual.iloc[i]-expected.iloc[i]:+.2f} 个百分点。")
+                add(rule, [i], col, message)
         elif kind in ("total_required", "total_sum", "share") and {"机构", "车型"}.issubset(df):
             if kind == "share" and report not in ("T1", "T2"):
                 continue
@@ -116,7 +123,9 @@ def validate_frame(frame, sheet="", first_data_row=2, report="T2", share_toleran
                 elif kind == "share":
                     values = pd.to_numeric(details[col], errors="coerce")
                     if not len(values) or values.isna().any() or abs(values.sum() - 100) > rule["tolerance"]:
-                        add(rule, list(group.index[:1]), col, rule["name"])
+                        total = "明细不全，无法合计" if values.empty or values.isna().any() else f"合计 {values.sum():g}%"
+                        add(rule, list(group.index[:1]), col,
+                            f"{group.iloc[0]['机构']} 保费占比{total}，目标 100%（容差 ±{rule['tolerance']:g} 个百分点）。")
                 elif len(totals) == 1:
                     values = pd.to_numeric(details[col], errors="coerce")
                     total = pd.to_numeric(totals[col], errors="coerce").iloc[0]

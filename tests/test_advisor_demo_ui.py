@@ -94,7 +94,7 @@ def _md(app):
 
 def _threads(app):
     """session_state 中全部顾问对话线程：键 = advisor_history_{数据指纹}_{机构/车型/规则}。"""
-    return {k: list(app.session_state[k]) for k in app.session_state.keys()
+    return {k: list(app.session_state[k]) for k in app.session_state.filtered_state.keys()
             if k.startswith("advisor_history_")}
 
 
