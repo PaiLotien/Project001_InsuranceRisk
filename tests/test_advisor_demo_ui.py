@@ -80,6 +80,7 @@ def advisor_page(tmp_path, expected):
         ask = stack.enter_context(patch("src.advisor.service.ask_advisor", side_effect=_ask))
         app = AppTest.from_file(str(APP), default_timeout=90).run()
         app.sidebar.radio[0].set_value("AI 风控顾问").run()
+        app.radio(key="advisor_version").set_value("1.0").run()
         assert not app.exception
         yield app, calls
 

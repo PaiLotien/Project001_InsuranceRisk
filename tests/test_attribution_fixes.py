@@ -65,6 +65,7 @@ def test_ai_page_uses_configured_thresholds_without_model_call(tmp_path):
     with patch('src.alerts.thresholds.configured_thresholds',return_value={'yellow':88,'orange':95,'red':105}), patch('src.advisor.service.advisor_health',return_value=health), patch('src.advisor.archive.DEFAULT_DB',tmp_path/'test-archive.db'):
         app=AppTest.from_file(path,default_timeout=30).run()
         app.sidebar.radio[0].set_value('AI 风控顾问').run()
+        app.radio(key="advisor_version").set_value("1.0").run()
         with patch('src.advisor.service.ask_advisor',return_value=result) as ask:
             next(b for b in app.button if b.label=='生成预警解读').click().run()
             assert not app.exception

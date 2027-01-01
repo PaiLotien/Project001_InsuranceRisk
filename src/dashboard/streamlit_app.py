@@ -810,6 +810,11 @@ def render_notification_center():
 # AI 风控顾问
 
 def render_ai_advisor():
+    if st.radio("顾问版本", ["2.0", "1.0"], horizontal=True, key="advisor_version") == "2.0":
+        from src.dashboard.advisor_v2 import render_v2
+        render_v2(*get_usable_data())
+        return
+
     from src.advisor.context import verified_context, monitoring_context
     from src.advisor.service import advisor_health, rebuild_index, stream_advisor, ask_advisor, cache_stats, clear_cache
     from src.advisor import rag
@@ -1041,7 +1046,7 @@ else:
 try:
     from src.advisor.service import start_warmup
 
-    if page == "AI 风控顾问":
+    if page == "AI 风控顾问" and st.session_state.get("advisor_version") == "1.0":
         start_warmup()
 except Exception:
     pass
